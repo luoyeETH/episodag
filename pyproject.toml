@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "episodag"
+version = "0.1.0"
+description = "Deterministic SQLite causal-episodic memory and token-budget context compiler with a built-in MCP server."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "luoyeETH", email = "dev@luoye.de" },
+]
+keywords = [
+    "ai-agents",
+    "agent-memory",
+    "causal-dag",
+    "bitemporal",
+    "context-compiler",
+    "sqlite",
+    "fts5",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Database :: Database Engines/Servers",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.10",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+episodag = "episodag.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/luoyeETH/episodag"
+Repository = "https://github.com/luoyeETH/episodag"
+Issues = "https://github.com/luoyeETH/episodag/issues"
+Changelog = "https://github.com/luoyeETH/episodag/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+episodag = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests", "benchmarks", "examples"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = "src"
