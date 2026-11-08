@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
+import re
 from typing import Any
 
 from episodag.models import (
@@ -12,11 +13,120 @@ from episodag.models import (
     CycleError,
     EdgeType,
     Explanation,
+    MemoryLayer,
     MemoryNode,
     compute_edge_id,
     now_utc,
 )
 from episodag.storage import Storage
+
+_MULTI_VALUED_PREDICATES: frozenset[str] = frozenset(
+    {
+        "has",
+        "contains",
+        "includes",
+        "tag",
+        "tags",
+        "member",
+        "dependency",
+        "note",
+        "observes",
+    }
+)
+
+_ANTONYM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("enabled", "disabled"),
+    ("enable", "disable"),
+    ("true", "false"),
+    ("yes", "no"),
+    ("allow", "deny"),
+    ("allowed", "denied"),
+    ("active", "inactive"),
+    ("open", "closed"),
+    ("public", "private"),
+    ("on", "off"),
+    ("read-only", "read-write"),
+    ("primary", "standby"),
+    ("healthy", "unhealthy"),
+    ("required", "optional"),
+)
+
+_NEGATION_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|cannot|can't|won't|don't|doesn't|isn't|aren't|disabled|deprecated|forbid|forbidden)\b",
+    re.IGNORECASE,
+)
+
+_WORD_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)?")
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
+def beliefs_contradict(existing: MemoryNode, candidate: MemoryNode) -> tuple[bool, str]:
+    """Deterministically test whether two semantic belief nodes contradict each other."""
+    if existing.layer != MemoryLayer.SEMANTIC or candidate.layer != MemoryLayer.SEMANTIC:
+        return (False, "")
+    if existing.node_id == candidate.node_id:
+        return (False, "")
+
+    subj_a = _normalize_text(existing.subject)
+    subj_b = _normalize_text(candidate.subject)
+    if not subj_a or subj_a != subj_b:
+        return (False, "")
+
+    pred_a = _normalize_text(existing.predicate)
+    pred_b = _normalize_text(candidate.predicate)
+    if pred_a and pred_b and pred_a != pred_b:
+        return (False, "")
+
+    if existing.metadata.get("multi_valued") or candidate.metadata.get("multi_valued"):
+        return (False, "")
+    if pred_a in _MULTI_VALUED_PREDICATES or pred_b in _MULTI_VALUED_PREDICATES:
+        return (False, "")
+
+    # 1. Exact structured value mismatch.
+    val_a = _normalize_text(existing.value)
+    val_b = _normalize_text(candidate.value)
+    if val_a and val_b:
+        if val_a != val_b:
+            pred_label = pred_b or pred_a or "*"
+            return (
+                True,
+                f"value conflict on ({subj_a}, {pred_label}): {existing.value!r} vs {candidate.value!r}",
+            )
+        return (False, "")
+
+    # Identical content is reinforcement, not contradiction.
+    if existing.content_hash and existing.content_hash == candidate.content_hash:
+        return (False, "")
+    norm_a = _normalize_text(existing.content)
+    norm_b = _normalize_text(candidate.content)
+    if norm_a == norm_b:
+        return (False, "")
+
+    # 2. Explicit antonym or negation polarity flip.
+    words_a = set(_WORD_RE.findall(norm_a))
+    words_b = set(_WORD_RE.findall(norm_b))
+    for pos, neg in _ANTONYM_PAIRS:
+        if (pos in words_a and neg in words_b) or (neg in words_a and pos in words_b):
+            return (
+                True,
+                f"polarity conflict on {subj_a!r}: {pos!r} vs {neg!r}",
+            )
+    neg_a = bool(_NEGATION_RE.search(norm_a))
+    neg_b = bool(_NEGATION_RE.search(norm_b))
+    if neg_a != neg_b:
+        return (True, f"negation conflict on subject {subj_a!r}")
+
+    # 3. Functional single-valued predicate conflict with divergent statement.
+    if pred_a and pred_a == pred_b:
+        return (
+            True,
+            f"conflicting belief for ({subj_a}, {pred_a})",
+        )
+
+    return (False, "")
 
 CAUSAL_CHAIN_EDGE_TYPES: tuple[EdgeType, ...] = (
     EdgeType.CAUSED_BY,
@@ -412,3 +522,115 @@ class CausalGraph:
         if superseded_by is not None:
             parts.append(f"Superseded by: {superseded_by.node_id}")
         return " | ".join(parts)
+
+    def detect_contradictions(
+        self,
+        node: MemoryNode,
+        *,
+        branch: str | None = None,
+        as_of: float | None = None,
+    ) -> list[tuple[MemoryNode, str]]:
+        """Return active semantic beliefs on ``branch`` that contradict ``node``."""
+        if node.layer != MemoryLayer.SEMANTIC or not node.subject.strip():
+            return []
+        target_branch = branch or node.branch
+        existing_beliefs = self._storage.find_active_beliefs(
+            branch=target_branch,
+            subject=node.subject,
+            predicate=node.predicate if node.predicate.strip() else None,
+            as_of=as_of,
+        )
+        conflicts: list[tuple[MemoryNode, str]] = []
+        for old in sorted(existing_beliefs, key=lambda n: (n.valid_from, n.node_id)):
+            is_conflict, reason = beliefs_contradict(old, node)
+            if is_conflict:
+                conflicts.append((old, reason))
+        return conflicts
+
+    def supersede_belief(
+        self,
+        old_node_id: str,
+        new_node_id: str,
+        *,
+        branch: str = "main",
+        at_time: float | None = None,
+        record_contradiction: bool = True,
+        reason: str = "",
+    ) -> tuple[CausalEdge, CausalEdge | None]:
+        """Mark ``old_node_id`` superseded by ``new_node_id`` while preserving full history."""
+        old_node = self._storage.require_node(old_node_id, branch=branch)
+        new_node = self._storage.require_node(new_node_id, branch=branch)
+        if old_node.node_id == new_node.node_id:
+            raise CycleError(new_node_id, old_node_id, [new_node_id, old_node_id])
+
+        cutoff = at_time if at_time is not None else new_node.valid_from
+        meta = {"reason": reason} if reason else {}
+        with self._storage.transaction():
+            sup_edge = self.link(
+                new_node_id,
+                old_node_id,
+                EdgeType.SUPERSEDES,
+                branch=branch,
+                recorded_at=new_node.recorded_at,
+                metadata=meta,
+            )
+            contra_edge: CausalEdge | None = None
+            if record_contradiction:
+                contra_edge = self.link(
+                    new_node_id,
+                    old_node_id,
+                    EdgeType.CONTRADICTS,
+                    branch=branch,
+                    recorded_at=new_node.recorded_at,
+                    metadata=meta,
+                )
+            self._storage.update_node_validity(
+                old_node_id,
+                branch=branch,
+                valid_to=cutoff,
+                superseded_by=new_node_id,
+            )
+        return (sup_edge, contra_edge)
+
+    def reconcile_belief(
+        self,
+        node: MemoryNode,
+        *,
+        auto_supersede: bool = True,
+        at_time: float | None = None,
+    ) -> tuple[list[MemoryNode], list[CausalEdge]]:
+        """Detect contradictions for a newly stored semantic belief and optionally supersede."""
+        if node.layer != MemoryLayer.SEMANTIC or not node.subject.strip():
+            return ([], [])
+        conflicts = self.detect_contradictions(node, branch=node.branch)
+        if not conflicts:
+            return ([], [])
+
+        superseded_nodes: list[MemoryNode] = []
+        created_edges: list[CausalEdge] = []
+        with self._storage.transaction():
+            for old_node, reason in conflicts:
+                if auto_supersede and node.valid_from >= old_node.valid_from:
+                    sup_edge, contra_edge = self.supersede_belief(
+                        old_node.node_id,
+                        node.node_id,
+                        branch=node.branch,
+                        at_time=at_time if at_time is not None else node.valid_from,
+                        record_contradiction=True,
+                        reason=reason,
+                    )
+                    superseded_nodes.append(old_node)
+                    created_edges.append(sup_edge)
+                    if contra_edge is not None:
+                        created_edges.append(contra_edge)
+                else:
+                    contra_edge = self.link(
+                        node.node_id,
+                        old_node.node_id,
+                        EdgeType.CONTRADICTS,
+                        branch=node.branch,
+                        recorded_at=node.recorded_at,
+                        metadata={"reason": reason},
+                    )
+                    created_edges.append(contra_edge)
+        return (superseded_nodes, created_edges)
