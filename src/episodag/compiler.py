@@ -1,0 +1,643 @@
+"""Deterministic token-budget context compiler with exact provenance receipts."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import hashlib
+import time
+from typing import Literal
+
+from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph
+from episodag.models import (
+    CausalEdge,
+    CompiledItem,
+    ContextBundle,
+    EvictedItem,
+    EvictionReason,
+    MemoryLayer,
+    MemoryNode,
+    ProvenanceReceipt,
+    canonical_json,
+    now_utc,
+)
+from episodag.scoring import HybridScorer, ScoredCandidate, ScoringConfig, tokenize_terms
+from episodag.storage import Storage
+
+PackingMode = Literal["knapsack", "greedy"]
+
+_KNAPSACK_DP_CELL_LIMIT = 250_000
+
+
+class ContextCompiler:
+    """Packs the highest-value memory context under a strict ``max_tokens`` ceiling."""
+
+    def __init__(
+        self,
+        storage: Storage,
+        graph: CausalGraph,
+        scorer: HybridScorer,
+    ) -> None:
+        self._storage = storage
+        self._graph = graph
+        self._scorer = scorer
+
+    def compile(
+        self,
+        query: str,
+        *,
+        max_tokens: int,
+        branch: str = "main",
+        as_of: float | None = None,
+        recorded_as_of: float | None = None,
+        include_causal_deps: bool = True,
+        max_causal_depth: int = 2,
+        min_score: float = 0.0,
+        layers: Sequence[MemoryLayer | str] | None = None,
+        packing: PackingMode = "knapsack",
+        audit_other_branches: bool = True,
+        scoring_config: ScoringConfig | None = None,
+    ) -> ContextBundle:
+        """Deterministically compile a token-bounded context bundle and provenance receipt."""
+        if max_tokens < 0:
+            raise ValueError(f"max_tokens must be non-negative, got {max_tokens}")
+        if packing not in ("knapsack", "greedy"):
+            raise ValueError(f"Unsupported packing strategy: {packing!r}")
+
+        t0 = time.perf_counter()
+        self._storage.ensure_branch_exists(branch)
+        effective_as_of = as_of if as_of is not None else now_utc()
+        cfg = scoring_config or self._scorer.config
+
+        allowed_layers: frozenset[MemoryLayer] | None = None
+        if layers is not None:
+            allowed_layers = frozenset(
+                l if isinstance(l, MemoryLayer) else MemoryLayer(l) for l in layers
+            )
+
+        # 1. Gather candidates + audit superseded, not-yet-valid, layer-excluded, and cross-branch matches.
+        active_by_id: dict[str, MemoryNode] = {}
+        bm25_raw_by_id: dict[str, float] = {}
+        evicted: list[EvictedItem] = []
+        evicted_keys: set[tuple[str, str]] = set()  # (branch, node_id)
+
+        def _record_eviction(item: EvictedItem) -> None:
+            key = (item.branch, item.node_id)
+            if key not in evicted_keys:
+                evicted_keys.add(key)
+                evicted.append(item)
+
+        def _classify_branch_node(node: MemoryNode) -> bool:
+            """Return True if node is active and eligible for scoring on ``branch``."""
+            if recorded_as_of is not None and node.recorded_at > recorded_as_of:
+                return False
+            if node.valid_from > effective_as_of:
+                _record_eviction(
+                    EvictedItem(
+                        node_id=node.node_id,
+                        layer=node.layer,
+                        branch=node.branch,
+                        token_cost=max(1, node.token_count),
+                        score=0.0,
+                        reason=EvictionReason.NOT_YET_VALID,
+                        detail="node valid_from is after as_of",
+                    )
+                )
+                return False
+            if node.is_superseded_at(effective_as_of):
+                detail = (
+                    f"superseded_by={node.superseded_by}"
+                    if node.superseded_by
+                    else "valid_to <= as_of"
+                )
+                _record_eviction(
+                    EvictedItem(
+                        node_id=node.node_id,
+                        layer=node.layer,
+                        branch=node.branch,
+                        token_cost=max(1, node.token_count),
+                        score=0.0,
+                        reason=EvictionReason.SUPERSEDED,
+                        detail=detail,
+                    )
+                )
+                return False
+            if allowed_layers is not None and node.layer not in allowed_layers:
+                _record_eviction(
+                    EvictedItem(
+                        node_id=node.node_id,
+                        layer=node.layer,
+                        branch=node.branch,
+                        token_cost=max(1, node.token_count),
+                        score=0.0,
+                        reason=EvictionReason.LAYER_EXCLUDED,
+                        detail=f"layer '{node.layer.value}' excluded by filter",
+                    )
+                )
+                return False
+            active_by_id[node.node_id] = node
+            return True
+
+        # 1a. FTS5 lexical hits on target branch (includes superseded rows for audit receipt).
+        has_query_terms = bool(tokenize_terms(query))
+        if has_query_terms:
+            fts_hits = self._storage.fts_search(query, branch=branch, limit=cfg.candidate_limit)
+            for node, raw_bm25 in fts_hits:
+                if _classify_branch_node(node):
+                    bm25_raw_by_id[node.node_id] = raw_bm25
+
+        # 1b. Always pull active pinned nodes on branch.
+        for node in self._storage.list_nodes(
+            branch=branch,
+            as_of=effective_as_of,
+            recorded_as_of=recorded_as_of,
+            pinned_only=True,
+        ):
+            _classify_branch_node(node)
+
+        # 1c. Always include recent working-memory scratchpad nodes.
+        for node in self._storage.list_nodes(
+            branch=branch,
+            layer=MemoryLayer.WORKING,
+            as_of=effective_as_of,
+            recorded_as_of=recorded_as_of,
+            limit=16,
+        ):
+            _classify_branch_node(node)
+
+        # 1d. Fallback to recent active nodes when query is empty or has sparse lexical matches.
+        if not has_query_terms or len(active_by_id) < cfg.recent_fallback_limit:
+            for node in self._storage.list_nodes(
+                branch=branch,
+                as_of=effective_as_of,
+                recorded_as_of=recorded_as_of,
+                limit=cfg.recent_fallback_limit,
+            ):
+                _classify_branch_node(node)
+
+        # 1e. Pull causal ancestors of lexical/pinned seeds so causal prerequisites are scored.
+        if include_causal_deps and active_by_id and max_causal_depth > 0:
+            seed_ids = sorted(
+                active_by_id.keys(),
+                key=lambda nid: (
+                    0 if active_by_id[nid].pinned else 1,
+                    bm25_raw_by_id.get(nid, 1e9),
+                    nid,
+                ),
+            )[: cfg.causal_seed_count]
+            for sid in seed_ids:
+                for anc in self._graph.ancestors(
+                    sid,
+                    branch=branch,
+                    max_depth=max_causal_depth,
+                    edge_types=CAUSAL_CHAIN_EDGE_TYPES,
+                ):
+                    if anc.node_id not in active_by_id:
+                        _classify_branch_node(anc)
+
+        # 1f. Audit query-matching nodes that live only on other branches.
+        if audit_other_branches and has_query_terms:
+            other_hits = self._storage.fts_search_other_branches(
+                query,
+                exclude_branch=branch,
+                limit=32,
+            )
+            for node, _ in other_hits:
+                if node.node_id in active_by_id:
+                    continue
+                if recorded_as_of is not None and node.recorded_at > recorded_as_of:
+                    continue
+                if not node.is_valid_at(effective_as_of):
+                    continue
+                _record_eviction(
+                    EvictedItem(
+                        node_id=node.node_id,
+                        layer=node.layer,
+                        branch=node.branch,
+                        token_cost=max(1, node.token_count),
+                        score=0.0,
+                        reason=EvictionReason.BRANCH_EXCLUDED,
+                        detail=f"node resides on branch '{node.branch}'",
+                    )
+                )
+
+        # 2. Score all eligible active candidates deterministically.
+        scored_list = self._scorer.score_candidates(
+            query,
+            list(active_by_id.values()),
+            bm25_raw_by_id=bm25_raw_by_id,
+            branch=branch,
+            as_of=effective_as_of,
+            config=cfg,
+        )
+        scored_by_id: dict[str, ScoredCandidate] = {sc.node.node_id: sc for sc in scored_list}
+
+        # 3. Partition pinned, low-score, and packable candidates.
+        pinned_candidates: list[ScoredCandidate] = []
+        packable_candidates: list[ScoredCandidate] = []
+        low_score_candidates: dict[str, ScoredCandidate] = {}
+
+        for sc in scored_list:
+            if sc.node.pinned:
+                pinned_candidates.append(sc)
+            elif sc.score.final_score < min_score:
+                low_score_candidates[sc.node.node_id] = sc
+            else:
+                packable_candidates.append(sc)
+
+        # 4. Pack within strict max_tokens ceiling.
+        selected_map: dict[str, CompiledItem] = {}
+        used_tokens = 0
+
+        # 4a. Pinned items have highest priority, still respecting max_tokens strictly.
+        for sc in pinned_candidates:
+            cost = max(1, sc.node.token_count)
+            if used_tokens + cost <= max_tokens:
+                selected_map[sc.node.node_id] = CompiledItem(
+                    node=sc.node,
+                    token_cost=cost,
+                    score=sc.score,
+                    reason="pinned",
+                )
+                used_tokens += cost
+            else:
+                _record_eviction(
+                    EvictedItem(
+                        node_id=sc.node.node_id,
+                        layer=sc.node.layer,
+                        branch=sc.node.branch,
+                        token_cost=cost,
+                        score=sc.score.final_score,
+                        reason=EvictionReason.BUDGET_EXCEEDED,
+                        detail="pinned node exceeds remaining token budget",
+                    )
+                )
+
+        # 4b. Pack non-pinned eligible candidates with chosen packing algorithm.
+        remaining_budget = max_tokens - used_tokens
+        if packable_candidates and remaining_budget > 0:
+            if packing == "knapsack":
+                chosen = self._pack_knapsack(packable_candidates, remaining_budget)
+            else:
+                chosen = self._pack_greedy(packable_candidates, remaining_budget)
+            for sc in chosen:
+                cost = max(1, sc.node.token_count)
+                selected_map[sc.node.node_id] = CompiledItem(
+                    node=sc.node,
+                    token_cost=cost,
+                    score=sc.score,
+                    reason="ranked",
+                )
+                used_tokens += cost
+
+        # 4c. Pull in causal prerequisites of selected items where budget allows.
+        if include_causal_deps and selected_map and max_causal_depth > 0:
+            used_tokens = self._pull_causal_dependencies(
+                selected_map=selected_map,
+                scored_by_id=scored_by_id,
+                branch=branch,
+                max_tokens=max_tokens,
+                used_tokens=used_tokens,
+                max_causal_depth=max_causal_depth,
+            )
+
+        # 4d. Account for every unselected active candidate cleanly in receipt.evicted.
+        for sc in scored_list:
+            nid = sc.node.node_id
+            if nid in selected_map:
+                continue
+            cost = max(1, sc.node.token_count)
+            if nid in low_score_candidates:
+                _record_eviction(
+                    EvictedItem(
+                        node_id=nid,
+                        layer=sc.node.layer,
+                        branch=sc.node.branch,
+                        token_cost=cost,
+                        score=sc.score.final_score,
+                        reason=EvictionReason.LOW_SCORE,
+                        detail=f"score {sc.score.final_score:.6f} < min_score {min_score:.6f}",
+                    )
+                )
+            else:
+                _record_eviction(
+                    EvictedItem(
+                        node_id=nid,
+                        layer=sc.node.layer,
+                        branch=sc.node.branch,
+                        token_cost=cost,
+                        score=sc.score.final_score,
+                        reason=EvictionReason.BUDGET_EXCEEDED,
+                        detail=f"requires {cost} tokens; remaining budget {max_tokens - used_tokens}",
+                    )
+                )
+
+        # 5. Finalize deterministic ordering, causal edges, rendered bundle, and provenance hash.
+        ordered_included = tuple(
+            sorted(
+                selected_map.values(),
+                key=lambda item: (
+                    0 if item.node.pinned else 1,
+                    -item.score.final_score,
+                    item.node.node_id,
+                ),
+            )
+        )
+        ordered_evicted = tuple(
+            sorted(
+                evicted,
+                key=lambda ev: (ev.reason.value, -ev.score, ev.branch, ev.node_id),
+            )
+        )
+
+        # Hard accounting invariant checks.
+        recomputed_tokens = sum(item.token_cost for item in ordered_included)
+        assert recomputed_tokens == used_tokens, "Token accounting mismatch"
+        assert used_tokens <= max_tokens, f"Token ceiling exceeded: {used_tokens} > {max_tokens}"
+
+        included_ids = [item.node.node_id for item in ordered_included]
+        bundle_edges = tuple(self._storage.get_edges_between(included_ids, branch=branch))
+        rendered_text = self._render_context(ordered_included, bundle_edges)
+
+        determinism_hash = self._compute_determinism_hash(
+            query=query,
+            branch=branch,
+            as_of=effective_as_of,
+            max_tokens=max_tokens,
+            used_tokens=used_tokens,
+            packing=packing,
+            included=ordered_included,
+            evicted=ordered_evicted,
+            edges=bundle_edges,
+            text=rendered_text,
+        )
+
+        compile_ms = (time.perf_counter() - t0) * 1000.0
+        receipt = ProvenanceReceipt(
+            query=query,
+            branch=branch,
+            as_of=effective_as_of,
+            max_tokens=max_tokens,
+            used_tokens=used_tokens,
+            total_candidates=len(ordered_included) + len(ordered_evicted),
+            packing=packing,
+            included=ordered_included,
+            evicted=ordered_evicted,
+            causal_edges=bundle_edges,
+            determinism_hash=determinism_hash,
+            compile_ms=compile_ms,
+        )
+        return ContextBundle(
+            text=rendered_text,
+            items=ordered_included,
+            edges=bundle_edges,
+            receipt=receipt,
+            max_tokens=max_tokens,
+            used_tokens=used_tokens,
+        )
+
+    @staticmethod
+    def _pack_greedy(
+        candidates: Sequence[ScoredCandidate],
+        budget: int,
+    ) -> list[ScoredCandidate]:
+        ordered = sorted(candidates, key=lambda sc: (-sc.score.final_score, sc.node.node_id))
+        chosen: list[ScoredCandidate] = []
+        used = 0
+        for sc in ordered:
+            cost = max(1, sc.node.token_count)
+            if used + cost <= budget:
+                chosen.append(sc)
+                used += cost
+        return chosen
+
+    @staticmethod
+    def _pack_knapsack(
+        candidates: Sequence[ScoredCandidate],
+        budget: int,
+    ) -> list[ScoredCandidate]:
+        ordered = sorted(candidates, key=lambda sc: (-sc.score.final_score, sc.node.node_id))
+        fitting = [sc for sc in ordered if max(1, sc.node.token_count) <= budget]
+        if not fitting:
+            return []
+        if sum(max(1, sc.node.token_count) for sc in fitting) <= budget:
+            return fitting
+
+        n = len(fitting)
+        if n * budget <= _KNAPSACK_DP_CELL_LIMIT:
+            # Exact deterministic 0/1 knapsack DP with integer micro-score weights.
+            weights = [max(1, sc.node.token_count) for sc in fitting]
+            values = [max(1, int(round(sc.score.final_score * 1_000_000))) for sc in fitting]
+
+            dp: list[int] = [0] * (budget + 1)
+            take: list[bytearray] = [bytearray(budget + 1) for _ in range(n)]
+
+            for i in range(n):
+                w = weights[i]
+                v = values[i]
+                row_take = take[i]
+                for cap in range(budget, w - 1, -1):
+                    cand_val = dp[cap - w] + v
+                    if cand_val > dp[cap]:
+                        dp[cap] = cand_val
+                        row_take[cap] = 1
+
+            chosen_indices: list[int] = []
+            cap = budget
+            for i in range(n - 1, -1, -1):
+                if take[i][cap]:
+                    chosen_indices.append(i)
+                    cap -= weights[i]
+            chosen_indices.reverse()
+            return [fitting[i] for i in chosen_indices]
+
+        # Deterministic 1/2-approximation fallback for very large budgets.
+        by_density = sorted(
+            fitting,
+            key=lambda sc: (
+                -(sc.score.final_score / max(1, sc.node.token_count)),
+                -sc.score.final_score,
+                sc.node.node_id,
+            ),
+        )
+        pack_a: list[ScoredCandidate] = []
+        used_a = 0
+        for sc in by_density:
+            cost = max(1, sc.node.token_count)
+            if used_a + cost <= budget:
+                pack_a.append(sc)
+                used_a += cost
+
+        pack_b = ContextCompiler._pack_greedy(fitting, budget)
+        val_a = sum(sc.score.final_score for sc in pack_a)
+        val_b = sum(sc.score.final_score for sc in pack_b)
+        return pack_a if val_a >= val_b else pack_b
+
+    def _pull_causal_dependencies(
+        self,
+        *,
+        selected_map: dict[str, CompiledItem],
+        scored_by_id: dict[str, ScoredCandidate],
+        branch: str,
+        max_tokens: int,
+        used_tokens: int,
+        max_causal_depth: int,
+    ) -> int:
+        """Pull direct causal ancestors of selected nodes if budget allows."""
+        anchors = sorted(
+            selected_map.values(),
+            key=lambda item: (0 if item.node.pinned else 1, -item.score.final_score, item.node.node_id),
+        )
+        protected_ids: set[str] = {item.node.node_id for item in anchors if item.node.pinned}
+
+        for anchor in anchors:
+            if anchor.node.node_id not in selected_map:
+                continue
+            anc_dist = self._graph.ancestor_distances(
+                anchor.node.node_id,
+                branch=branch,
+                max_depth=max_causal_depth,
+                edge_types=CAUSAL_CHAIN_EDGE_TYPES,
+            )
+            ordered_ancs = sorted(anc_dist.keys(), key=lambda nid: (anc_dist[nid], nid))
+            for anc_id in ordered_ancs:
+                if anc_id in selected_map:
+                    protected_ids.add(anc_id)
+                    existing = selected_map[anc_id]
+                    if (
+                        existing.reason == "ranked"
+                        and existing.score.bm25_score == 0.0
+                        and existing.score.tfidf_score == 0.0
+                    ):
+                        selected_map[anc_id] = CompiledItem(
+                            node=existing.node,
+                            token_cost=existing.token_cost,
+                            score=existing.score,
+                            reason="causal_dependency",
+                            causal_anchor_id=anchor.node.node_id,
+                        )
+                    continue
+
+                anc_sc = scored_by_id.get(anc_id)
+                if anc_sc is None:
+                    continue
+                anc_cost = max(1, anc_sc.node.token_count)
+                if used_tokens + anc_cost <= max_tokens:
+                    selected_map[anc_id] = CompiledItem(
+                        node=anc_sc.node,
+                        token_cost=anc_cost,
+                        score=anc_sc.score,
+                        reason="causal_dependency",
+                        causal_anchor_id=anchor.node.node_id,
+                    )
+                    used_tokens += anc_cost
+                    protected_ids.add(anc_id)
+                    continue
+
+                # Try evicting strictly lower-value, non-pinned, non-protected leaf items
+                # if the anchor itself has strong relevance and swapping preserves total utility.
+                needed = (used_tokens + anc_cost) - max_tokens
+                evictable = sorted(
+                    [
+                        item
+                        for item in selected_map.values()
+                        if item.node.node_id not in protected_ids
+                        and item.node.node_id != anchor.node.node_id
+                        and not item.node.pinned
+                        and item.score.final_score < anchor.score.final_score * 0.5
+                    ],
+                    key=lambda item: (item.score.final_score, item.node.node_id),
+                )
+                reclaimed = 0
+                to_drop: list[str] = []
+                for victim in evictable:
+                    to_drop.append(victim.node.node_id)
+                    reclaimed += victim.token_cost
+                    if reclaimed >= needed:
+                        break
+                if reclaimed >= needed:
+                    for victim_id in to_drop:
+                        used_tokens -= selected_map.pop(victim_id).token_cost
+                    selected_map[anc_id] = CompiledItem(
+                        node=anc_sc.node,
+                        token_cost=anc_cost,
+                        score=anc_sc.score,
+                        reason="causal_dependency",
+                        causal_anchor_id=anchor.node.node_id,
+                    )
+                    used_tokens += anc_cost
+                    protected_ids.add(anc_id)
+
+        return used_tokens
+
+    @staticmethod
+    def _render_context(
+        items: Sequence[CompiledItem],
+        edges: Sequence[CausalEdge],
+    ) -> str:
+        if not items:
+            return ""
+        lines: list[str] = []
+        for item in items:
+            node = item.node
+            flags: list[str] = [node.layer.value, node.node_id]
+            if node.pinned:
+                flags.append("pinned")
+            if item.reason == "causal_dependency" and item.causal_anchor_id:
+                flags.append(f"cause_of:{item.causal_anchor_id}")
+            header = "|".join(flags)
+            if node.subject:
+                subj_part = (
+                    f"({node.subject} {node.predicate} {node.value}) ".strip() + " "
+                    if node.predicate or node.value
+                    else f"({node.subject}) "
+                )
+            else:
+                subj_part = ""
+            lines.append(f"[{header}] {subj_part}{node.content}")
+        for edge in edges:
+            lines.append(f"[edge] {edge.source_id} --{edge.edge_type.value}--> {edge.target_id}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _compute_determinism_hash(
+        *,
+        query: str,
+        branch: str,
+        as_of: float,
+        max_tokens: int,
+        used_tokens: int,
+        packing: str,
+        included: Sequence[CompiledItem],
+        evicted: Sequence[EvictedItem],
+        edges: Sequence[CausalEdge],
+        text: str,
+    ) -> str:
+        payload = canonical_json(
+            {
+                "query": query,
+                "branch": branch,
+                "as_of": round(as_of, 6),
+                "max_tokens": max_tokens,
+                "used_tokens": used_tokens,
+                "packing": packing,
+                "included": [
+                    [
+                        item.node.node_id,
+                        item.token_cost,
+                        item.score.final_score,
+                        item.reason,
+                        item.causal_anchor_id,
+                    ]
+                    for item in included
+                ],
+                "evicted": [
+                    [ev.branch, ev.node_id, ev.reason.value, ev.score]
+                    for ev in evicted
+                ],
+                "edges": [
+                    [e.source_id, e.edge_type.value, e.target_id] for e in edges
+                ],
+                "text": text,
+            }
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
