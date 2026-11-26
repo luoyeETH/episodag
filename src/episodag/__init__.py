@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+__version__ = "0.1.0"
+
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
 from episodag.graph import CausalGraph, beliefs_contradict
+from episodag.mcp_server import MCPServer
 from episodag.memory import Episodag
 from episodag.models import (
     DAG_EDGE_TYPES,
@@ -41,8 +44,6 @@ from episodag.models import (
 from episodag.scoring import HybridScorer, ScoredCandidate, ScoringConfig, TfidfCosineScorer
 from episodag.storage import SCHEMA_VERSION, Storage
 
-__version__ = "0.1.0"
-
 __all__ = [
     "BranchDiff",
     "BranchError",
@@ -65,6 +66,7 @@ __all__ = [
     "Explanation",
     "GCReport",
     "HybridScorer",
+    "MCPServer",
     "MemoryLayer",
     "MemoryNode",
     "MergeConflict",
