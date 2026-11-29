@@ -690,12 +690,10 @@ class BranchManager:
             changed = self._changed_node_fields(t_node, s_node)
             if not changed:
                 continue
-            # Allow clean fast-forward supersession if only valid_to / superseded_by changed.
+            # Supersession updates only valid_to / superseded_by; competing active successors
+            # are detected below as semantic_contradiction conflicts without double-reporting.
             only_validity = set(changed) <= {"valid_to", "superseded_by"}
-            if only_validity and (
-                (t_node.valid_to is None and s_node.valid_to is not None)
-                or (s_node.valid_to is None and t_node.valid_to is not None)
-            ):
+            if only_validity:
                 continue
             conflicts.append(
                 MergeConflict(
