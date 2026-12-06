@@ -263,6 +263,52 @@ class CausalGraph:
         ordered_ids = sorted(nodes.keys(), key=lambda nid: (dist[nid], nid))
         return [nodes[nid] for nid in ordered_ids]
 
+    def batch_ancestor_distances(
+        self,
+        node_ids: Sequence[str],
+        *,
+        branch: str = "main",
+        max_depth: int = 2,
+        edge_types: Sequence[EdgeType] = LINEAGE_EDGE_TYPES,
+    ) -> dict[str, dict[str, int]]:
+        """Batch-compute ancestor distances for multiple nodes using minimal SQL round-trips."""
+        if not node_ids or max_depth <= 0:
+            return {}
+        unique_seeds = sorted(set(node_ids))
+        adj: dict[str, list[str]] = {}
+        frontier = list(unique_seeds)
+        expanded: set[str] = set()
+
+        for _ in range(max_depth):
+            to_query = [nid for nid in frontier if nid not in expanded]
+            if not to_query:
+                break
+            expanded.update(to_query)
+            edges = self._storage.get_edges_from_many(to_query, branch=branch, edge_types=edge_types)
+            next_frontier: set[str] = set()
+            for edge in edges:
+                adj.setdefault(edge.source_id, []).append(edge.target_id)
+                if edge.target_id not in expanded:
+                    next_frontier.add(edge.target_id)
+            frontier = sorted(next_frontier)
+
+        result: dict[str, dict[str, int]] = {}
+        for seed in unique_seeds:
+            dist: dict[str, int] = {}
+            seen: set[str] = {seed}
+            queue: deque[tuple[str, int]] = deque([(seed, 0)])
+            while queue:
+                curr, depth = queue.popleft()
+                if depth >= max_depth:
+                    continue
+                for nxt in adj.get(curr, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        dist[nxt] = depth + 1
+                        queue.append((nxt, depth + 1))
+            result[seed] = dist
+        return result
+
     def descendant_distances(
         self,
         node_id: str,

@@ -184,18 +184,29 @@ class ContextCompiler:
                     nid,
                 ),
             )[: cfg.causal_seed_count]
-            for sid in seed_ids:
-                for anc in self._graph.ancestors(
-                    sid,
-                    branch=branch,
-                    max_depth=max_causal_depth,
-                    edge_types=CAUSAL_CHAIN_EDGE_TYPES,
-                ):
-                    if anc.node_id not in active_by_id:
-                        _classify_branch_node(anc)
+            anc_map = self._graph.batch_ancestor_distances(
+                seed_ids,
+                branch=branch,
+                max_depth=max_causal_depth,
+                edge_types=CAUSAL_CHAIN_EDGE_TYPES,
+            )
+            missing_anc_ids = sorted(
+                {
+                    anc_id
+                    for dist_map in anc_map.values()
+                    for anc_id in dist_map
+                    if anc_id not in active_by_id
+                }
+            )
+            if missing_anc_ids:
+                anc_nodes = self._storage.get_nodes_by_ids(missing_anc_ids, branch=branch)
+                for anc_id in missing_anc_ids:
+                    anc_node = anc_nodes.get(anc_id)
+                    if anc_node is not None:
+                        _classify_branch_node(anc_node)
 
         # 1f. Audit query-matching nodes that live only on other branches.
-        if audit_other_branches and has_query_terms:
+        if audit_other_branches and has_query_terms and self._storage.branch_count() > 1:
             other_hits = self._storage.fts_search_other_branches(
                 query,
                 exclude_branch=branch,
@@ -488,16 +499,17 @@ class ContextCompiler:
             key=lambda item: (0 if item.node.pinned else 1, -item.score.final_score, item.node.node_id),
         )
         protected_ids: set[str] = {item.node.node_id for item in anchors if item.node.pinned}
+        batch_anc = self._graph.batch_ancestor_distances(
+            [a.node.node_id for a in anchors],
+            branch=branch,
+            max_depth=max_causal_depth,
+            edge_types=CAUSAL_CHAIN_EDGE_TYPES,
+        )
 
         for anchor in anchors:
             if anchor.node.node_id not in selected_map:
                 continue
-            anc_dist = self._graph.ancestor_distances(
-                anchor.node.node_id,
-                branch=branch,
-                max_depth=max_causal_depth,
-                edge_types=CAUSAL_CHAIN_EDGE_TYPES,
-            )
+            anc_dist = batch_anc.get(anchor.node.node_id, {})
             ordered_ancs = sorted(anc_dist.keys(), key=lambda nid: (anc_dist[nid], nid))
             for anc_id in ordered_ancs:
                 if anc_id in selected_map:

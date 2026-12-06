@@ -230,6 +230,7 @@ class Storage:
             "CREATE INDEX IF NOT EXISTS idx_nodes_branch_layer_valid ON nodes(branch, layer, valid_to, valid_from)",
             "CREATE INDEX IF NOT EXISTS idx_nodes_branch_subject ON nodes(branch, subject, predicate, valid_to)",
             "CREATE INDEX IF NOT EXISTS idx_nodes_branch_pinned ON nodes(branch, pinned, valid_to)",
+            "CREATE INDEX IF NOT EXISTS idx_nodes_branch_layer_rec ON nodes(branch, layer, recorded_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_nodes_branch_hash ON nodes(branch, content_hash)",
             "CREATE INDEX IF NOT EXISTS idx_nodes_branch_recorded ON nodes(branch, recorded_at)",
             "CREATE INDEX IF NOT EXISTS idx_edges_branch_source ON edges(branch, source_id, edge_type)",
@@ -403,6 +404,10 @@ class Storage:
     def branch_exists(self, branch: str) -> bool:
         row = self._conn.execute("SELECT 1 FROM branches WHERE name = ?", (branch,)).fetchone()
         return row is not None
+
+    def branch_count(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) AS c FROM branches").fetchone()
+        return int(row["c"]) if row is not None else 0
 
     def ensure_branch_exists(self, branch: str) -> None:
         if not self.branch_exists(branch):
@@ -642,7 +647,12 @@ class Storage:
         elif not include_superseded:
             clauses.append("valid_to IS NULL")
 
-        sql = f"SELECT * FROM nodes WHERE {' AND '.join(clauses)} ORDER BY recorded_at DESC, node_id ASC"
+        order_clause = (
+            "ORDER BY node_id ASC"
+            if (pinned_only and limit is None)
+            else "ORDER BY recorded_at DESC, node_id ASC"
+        )
+        sql = f"SELECT * FROM nodes WHERE {' AND '.join(clauses)} {order_clause}"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
@@ -828,6 +838,33 @@ class Storage:
                 """,
                 (branch, node_id),
             ).fetchall()
+        return [_row_to_edge(r) for r in rows]
+
+    def get_edges_from_many(
+        self,
+        node_ids: Sequence[str],
+        branch: str = "main",
+        edge_types: Sequence[EdgeType] | None = None,
+    ) -> list[CausalEdge]:
+        """Return all outgoing edges from any node in ``node_ids`` in a single query."""
+        if not node_ids:
+            return []
+        unique_ids = list(dict.fromkeys(node_ids))
+        placeholders = ",".join("?" for _ in unique_ids)
+        params: list[Any] = [branch, *unique_ids]
+        type_clause = ""
+        if edge_types:
+            t_placeholders = ",".join("?" for _ in edge_types)
+            type_clause = f" AND edge_type IN ({t_placeholders})"
+            params.extend(e.value for e in edge_types)
+        rows = self._conn.execute(
+            f"""
+            SELECT * FROM edges
+            WHERE branch = ? AND source_id IN ({placeholders}){type_clause}
+            ORDER BY source_id ASC, edge_type ASC, target_id ASC, edge_id ASC
+            """,
+            params,
+        ).fetchall()
         return [_row_to_edge(r) for r in rows]
 
     def get_edges_to(
