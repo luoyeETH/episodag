@@ -108,6 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="knapsack",
         help="Packing algorithm (default: knapsack).",
     )
+    p_compile.add_argument(
+        "--budget-mode",
+        choices=["exact", "estimated"],
+        default="exact",
+        help="Token budget enforcement mode: exact rendered-text ceiling (default) or fast content estimate.",
+    )
     p_compile.add_argument("--min-score", type=float, default=0.0, help="Minimum score cutoff.")
     p_compile.add_argument(
         "--layer",
@@ -120,12 +126,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("--receipt", action="store_true", help="Print full provenance receipt breakdown.")
 
     # explain
-    p_explain = sub.add_parser("explain", help="Explain a node via its causal chain and evidence.")
+    p_explain = sub.add_parser(
+        "explain",
+        help="Explain why memories were selected/excluded for a query, or trace a node's causal lineage.",
+    )
     _add_common_flags(p_explain)
-    p_explain.add_argument("node_id", help="Target memory node ID.")
+    p_explain.add_argument(
+        "target",
+        help="Natural-language retrieval query or memory node ID (auto-detected unless --query/--node is set).",
+    )
+    p_explain.add_argument("--query", dest="force_query", action="store_true", help="Force query-level retrieval explanation.")
+    p_explain.add_argument("--node", dest="force_node", action="store_true", help="Force node-level causal lineage explanation.")
     p_explain.add_argument("--branch", default=None, help="Branch to inspect.")
-    p_explain.add_argument("--as-of", default=None, help="Optional bi-temporal cutoff.")
-    p_explain.add_argument("--max-depth", type=int, default=12, help="Maximum causal traversal depth.")
+    p_explain.add_argument("--as-of", default=None, help="Optional bi-temporal valid-time cutoff.")
+    p_explain.add_argument("--recorded-as-of", default=None, help="Optional system-time cutoff (query mode).")
+    p_explain.add_argument("--max-tokens", type=int, default=2048, help="Token budget for query explanation (default: 2048).")
+    p_explain.add_argument(
+        "--packing",
+        choices=["knapsack", "greedy"],
+        default="knapsack",
+        help="Packing algorithm for query explanation (default: knapsack).",
+    )
+    p_explain.add_argument(
+        "--budget-mode",
+        choices=["exact", "estimated"],
+        default="exact",
+        help="Token budget enforcement mode for query explanation (default: exact).",
+    )
+    p_explain.add_argument("--min-score", type=float, default=0.0, help="Minimum score cutoff (query mode).")
+    p_explain.add_argument(
+        "--layer",
+        action="append",
+        choices=[m.value for m in MemoryLayer],
+        default=None,
+        help="Restrict query explanation to specific memory layer(s).",
+    )
+    p_explain.add_argument("--no-causal-deps", action="store_true", help="Disable causal ancestor inclusion (query mode).")
+    p_explain.add_argument("--max-depth", type=int, default=12, help="Maximum causal traversal depth (node mode).")
 
     # branch
     p_branch = sub.add_parser("branch", help="Git-like memory branching: list, fork, checkout, snapshot, rollback.")
@@ -213,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_json(data: Any) -> None:
-    print(json.dumps(data, indent=2, ensure_ascii=True))
+    print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
 def _run_demo(args: argparse.Namespace) -> dict[str, Any]:
@@ -295,12 +332,12 @@ def _run_demo(args: argparse.Namespace) -> dict[str, Any]:
         explanation = mem.explain(b_new.node_id)
         bundle = mem.compile(
             "primary database region failover",
-            max_tokens=64,
+            max_tokens=160,
             as_of="2026-01-10T09:30:00Z",
         )
         bundle_repeat = mem.compile(
             "primary database region failover",
-            max_tokens=64,
+            max_tokens=160,
             as_of="2026-01-10T09:30:00Z",
         )
         deterministic = bundle.receipt.determinism_hash == bundle_repeat.receipt.determinism_hash
@@ -456,6 +493,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     min_score=args.min_score,
                     layers=args.layer,
                     packing=args.packing,
+                    budget_mode=args.budget_mode,
                 )
                 if args.json:
                     _print_json(bundle.to_dict())
@@ -469,50 +507,84 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         print("\n--- Provenance Receipt ---")
                         print(
                             f"branch={r.branch} tokens={r.used_tokens}/{r.max_tokens} "
+                            f"(rendered={r.rendered_tokens}, content={r.content_tokens}, "
+                            f"budget_mode={r.budget_mode}, tokenizer={r.tokenizer_name}/{r.tokenizer_mode}) "
                             f"included={len(r.included)} evicted={len(r.evicted)} "
                             f"packing={r.packing} compile_ms={r.compile_ms:.2f}"
                         )
+                        if r.omitted_edges or r.trimmed_items:
+                            print(
+                                f"post_render_adjustments: trimmed_items={r.trimmed_items} "
+                                f"omitted_edges={r.omitted_edges}"
+                            )
                         print(f"determinism_hash={r.determinism_hash}")
                         if r.evicted:
                             print(f"evicted_by_reason={r.evicted_by_reason()}")
                             for ev in r.evicted:
+                                preview = f' "{ev.content}"' if ev.content else ""
                                 print(
                                     f"  - {ev.node_id} ({ev.branch}) [{ev.reason.value}] "
-                                    f"cost={ev.token_cost} score={ev.score:.4f} {ev.detail}"
+                                    f"cost={ev.token_cost} score={ev.score:.4f} {ev.detail}{preview}"
                                 )
                 return 0
 
             if args.command == "explain":
-                exp = mem.explain(
-                    args.node_id,
+                if args.force_node and args.force_query:
+                    raise ValueError("Cannot specify both --node and --query")
+
+                use_node_mode = args.force_node or (
+                    not args.force_query
+                    and mem.get(args.target, branch=args.branch) is not None
+                )
+                if use_node_mode:
+                    exp = mem.explain(
+                        args.target,
+                        branch=args.branch,
+                        as_of=args.as_of,
+                        max_depth=args.max_depth,
+                    )
+                    if args.json:
+                        _print_json(exp.to_dict())
+                    else:
+                        print(exp.summary)
+                        print("\nCausal Chain:")
+                        for idx, node in enumerate(exp.causal_chain, start=1):
+                            marker = " (target)" if node.node_id == exp.target.node_id else ""
+                            print(f"  {idx}. [{node.layer.value}|{node.node_id}]{marker} {node.content}")
+                        if exp.supporting:
+                            print("\nSupporting Evidence:")
+                            for node in exp.supporting:
+                                print(f"  + [{node.node_id}] {node.content}")
+                        if exp.contradicting:
+                            print("\nContradicting Evidence:")
+                            for node in exp.contradicting:
+                                print(f"  ! [{node.node_id}] {node.content}")
+                        if exp.supersedes:
+                            print("\nSupersedes:")
+                            for node in exp.supersedes:
+                                print(f"  ~ [{node.node_id}] {node.content}")
+                        if exp.superseded_by:
+                            print(
+                                f"\nSuperseded By: [{exp.superseded_by.node_id}] {exp.superseded_by.content}"
+                            )
+                    return 0
+
+                qexp = mem.explain_query(
+                    args.target,
+                    max_tokens=args.max_tokens,
                     branch=args.branch,
                     as_of=args.as_of,
-                    max_depth=args.max_depth,
+                    recorded_as_of=args.recorded_as_of,
+                    include_causal_deps=not args.no_causal_deps,
+                    min_score=args.min_score,
+                    layers=args.layer,
+                    packing=args.packing,
+                    budget_mode=args.budget_mode,
                 )
                 if args.json:
-                    _print_json(exp.to_dict())
+                    _print_json(qexp.to_dict())
                 else:
-                    print(exp.summary)
-                    print("\nCausal Chain:")
-                    for idx, node in enumerate(exp.causal_chain, start=1):
-                        marker = " (target)" if node.node_id == exp.target.node_id else ""
-                        print(f"  {idx}. [{node.layer.value}|{node.node_id}]{marker} {node.content}")
-                    if exp.supporting:
-                        print("\nSupporting Evidence:")
-                        for node in exp.supporting:
-                            print(f"  + [{node.node_id}] {node.content}")
-                    if exp.contradicting:
-                        print("\nContradicting Evidence:")
-                        for node in exp.contradicting:
-                            print(f"  ! [{node.node_id}] {node.content}")
-                    if exp.supersedes:
-                        print("\nSupersedes:")
-                        for node in exp.supersedes:
-                            print(f"  ~ [{node.node_id}] {node.content}")
-                    if exp.superseded_by:
-                        print(
-                            f"\nSuperseded By: [{exp.superseded_by.node_id}] {exp.superseded_by.content}"
-                        )
+                    print(qexp.format_text())
                 return 0
 
             if args.command == "branch":

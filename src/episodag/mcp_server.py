@@ -96,6 +96,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "items": {"type": "string", "enum": ["working", "episodic", "semantic"]},
                     },
                     "packing": {"type": "string", "enum": ["knapsack", "greedy"], "default": "knapsack"},
+                    "budget_mode": {
+                        "type": "string",
+                        "enum": ["exact", "estimated"],
+                        "default": "exact",
+                        "description": "Strict rendered-text ceiling ('exact') or fast content estimate ('estimated').",
+                    },
                 },
                 "required": ["query"],
             },
@@ -103,18 +109,28 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "memory_explain",
             "description": (
-                "Explain a memory node by returning its minimal causal chain, supporting "
-                "and contradicting evidence, and belief supersession lineage."
+                "Explain either a specific memory node's causal lineage (via node_id) "
+                "or why memories were selected and excluded for a natural-language query (via query)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "node_id": {"type": "string"},
+                    "node_id": {"type": "string", "description": "Target memory node ID for causal lineage."},
+                    "query": {"type": "string", "description": "Natural-language query for retrieval explanation."},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"]},
+                    "recorded_as_of": {"type": ["string", "number"]},
                     "max_depth": {"type": "integer", "minimum": 1, "default": 12},
+                    "max_tokens": {"type": "integer", "minimum": 0, "default": 2048},
+                    "packing": {"type": "string", "enum": ["knapsack", "greedy"], "default": "knapsack"},
+                    "budget_mode": {"type": "string", "enum": ["exact", "estimated"], "default": "exact"},
+                    "min_score": {"type": "number", "minimum": 0.0, "default": 0.0},
+                    "include_causal_deps": {"type": "boolean", "default": True},
+                    "layers": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["working", "episodic", "semantic"]},
+                    },
                 },
-                "required": ["node_id"],
             },
         },
         {
@@ -328,17 +344,36 @@ class MCPServer:
                 min_score=float(args.get("min_score", 0.0)),
                 layers=args.get("layers"),
                 packing=args.get("packing", "knapsack"),
+                budget_mode=args.get("budget_mode", "exact"),
             )
             return bundle.to_dict()
 
         if name == "memory_explain":
-            explanation = self._memory.explain(
-                str(args["node_id"]),
-                branch=self._branch(args),
-                as_of=args.get("as_of"),
-                max_depth=int(args.get("max_depth", 12)),
-            )
-            return explanation.to_dict()
+            node_id = args.get("node_id")
+            query = args.get("query")
+            if node_id is not None and str(node_id).strip():
+                explanation = self._memory.explain(
+                    str(node_id),
+                    branch=self._branch(args),
+                    as_of=args.get("as_of"),
+                    max_depth=int(args.get("max_depth", 12)),
+                )
+                return explanation.to_dict()
+            if query is not None and str(query).strip():
+                qexp = self._memory.explain_query(
+                    str(query),
+                    max_tokens=int(args.get("max_tokens", 2048)),
+                    branch=self._branch(args),
+                    as_of=args.get("as_of"),
+                    recorded_as_of=args.get("recorded_as_of"),
+                    include_causal_deps=bool(args.get("include_causal_deps", True)),
+                    min_score=float(args.get("min_score", 0.0)),
+                    layers=args.get("layers"),
+                    packing=args.get("packing", "knapsack"),
+                    budget_mode=args.get("budget_mode", "exact"),
+                )
+                return qexp.to_dict()
+            raise ValueError("memory_explain requires either 'node_id' or 'query'")
 
         if name == "memory_branch":
             action = str(args.get("action", "")).strip()
