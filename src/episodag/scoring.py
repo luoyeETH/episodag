@@ -10,9 +10,27 @@ import re
 
 from episodag.graph import CausalGraph
 from episodag.models import Embedder, MemoryLayer, MemoryNode, ScoreBreakdown
-from episodag.storage import Storage
+from episodag.storage import Storage, extract_cjk_terms
 
 _TERM_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
+_CJK_STOP_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "为什",
+        "什么",
+        "怎么",
+        "怎样",
+        "如何",
+        "哪个",
+        "哪些",
+        "是否",
+        "可以",
+        "一下",
+        "一个",
+        "我们",
+        "你们",
+        "他们",
+    }
+)
 
 _STOPWORDS: frozenset[str] = frozenset(
     {
@@ -47,10 +65,18 @@ _STOPWORDS: frozenset[str] = frozenset(
 
 
 def tokenize_terms(text: str) -> list[str]:
-    """Deterministically tokenize text into normalized searchable terms."""
-    raw = _TERM_RE.findall(text.lower())
-    filtered = [tok for tok in raw if tok not in _STOPWORDS and (len(tok) > 1 or tok.isdigit())]
-    return filtered if filtered else raw
+    """Deterministically tokenize multilingual text (Latin + CJK) into searchable terms."""
+    raw_ascii = _TERM_RE.findall(text.lower())
+    filtered_ascii = [
+        tok for tok in raw_ascii if tok not in _STOPWORDS and (len(tok) > 1 or tok.isdigit())
+    ]
+    cjk_raw = extract_cjk_terms(text, include_unigrams=False)
+    filtered_cjk = [tok for tok in cjk_raw if tok not in _CJK_STOP_BIGRAMS]
+
+    combined = [*filtered_ascii, *filtered_cjk]
+    if combined:
+        return combined
+    return [*raw_ascii, *cjk_raw]
 
 
 def node_searchable_text(node: MemoryNode) -> str:
@@ -79,12 +105,23 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
 
 
-def normalize_bm25(raw_bm25: float | None) -> float:
-    """Map SQLite FTS5 BM25 score (more negative = stronger match) into ``[0, 1)``."""
+def normalize_bm25(raw_bm25: float | None, *, max_pos: float | None = None) -> float:
+    """Map SQLite FTS5 BM25 score (more negative = stronger match) into ``[0, 1]``.
+
+    Combines smooth absolute saturation ``pos / (4 + pos)`` with query-relative
+    scaling ``pos / max_pos`` (when provided) so multi-term exact hits separate
+    cleanly from weak single-term matches while remaining strictly deterministic.
+    """
     if raw_bm25 is None:
         return 0.0
     pos = max(0.0, -raw_bm25)
-    return (pos + 0.15) / (1.15 + pos)
+    if pos == 0.0:
+        return 0.0
+    abs_norm = pos / (2.0 + pos)
+    if max_pos is not None and max_pos > 0.0:
+        rel_norm = min(1.0, pos / max_pos)
+        return 0.5 * abs_norm + 0.5 * rel_norm
+    return abs_norm
 
 
 @dataclass(frozen=True)
@@ -94,14 +131,16 @@ class ScoringConfig:
     bm25_weight: float = 0.55
     tfidf_weight: float = 0.45
     vector_weight: float = 0.35
-    base_relevance: float = 0.05
+    base_relevance: float = 0.02
     causal_boost: float = 0.45
     max_causal_hops: int = 2
     causal_seed_count: int = 12
     half_life_days_working: float = 1.0
-    half_life_days_episodic: float = 14.0
-    half_life_days_semantic: float = 90.0
+    half_life_days_episodic: float = 30.0
+    half_life_days_semantic: float = 180.0
     min_temporal_decay: float = 0.05
+    min_temporal_decay_episodic: float = 0.45
+    min_temporal_decay_semantic: float = 0.70
     pin_multiplier: float = 2.0
     candidate_limit: int = 256
     recent_fallback_limit: int = 32
@@ -235,11 +274,15 @@ class HybridScorer:
                 vector_scores[node.node_id] = max(0.0, cosine_similarity(q_vec, cached))
 
         # 3. Determine top lexical/vector seeds for causal proximity expansion.
+        max_bm25_pos = max(
+            (max(0.0, -raw) for raw in bm25_raw_by_id.values()),
+            default=0.0,
+        )
         seed_ids: list[str] = []
         if has_query:
             seed_rank: list[tuple[float, str]] = []
             for node in ordered_candidates:
-                bm = normalize_bm25(bm25_raw_by_id.get(node.node_id))
+                bm = normalize_bm25(bm25_raw_by_id.get(node.node_id), max_pos=max_bm25_pos)
                 tf = tfidf_scores.get(node.node_id, 0.0)
                 vs = vector_scores.get(node.node_id, 0.0)
                 lex = max(bm, tf, vs)
@@ -260,7 +303,11 @@ class HybridScorer:
         # 4. Multiplicative score synthesis with strict deterministic tie-breaking.
         scored: list[ScoredCandidate] = []
         for node in ordered_candidates:
-            bm25_norm = normalize_bm25(bm25_raw_by_id.get(node.node_id)) if has_query else 0.0
+            bm25_norm = (
+                normalize_bm25(bm25_raw_by_id.get(node.node_id), max_pos=max_bm25_pos)
+                if has_query
+                else 0.0
+            )
             tfidf_val = tfidf_scores.get(node.node_id, 0.0) if has_query else 0.0
             vec_val = vector_scores.get(node.node_id, 0.0) if has_query else 0.0
 
@@ -276,7 +323,7 @@ class HybridScorer:
             hop = causal_hops.get(node.node_id)
             causal_prox = 1.0 + (cfg.causal_boost / (1.0 + hop)) if hop is not None else 1.0
 
-            decay = self._temporal_decay(node, as_of=as_of, cfg=cfg)
+            decay = self._temporal_decay(node, as_of=as_of, cfg=cfg, has_query=has_query)
             conf_factor = 0.25 + 0.75 * max(0.0, min(1.0, node.confidence))
             pin_boost = cfg.pin_multiplier if node.pinned else 1.0
 
@@ -325,15 +372,25 @@ class HybridScorer:
         return cfg.base_relevance + (1.0 - cfg.base_relevance) * max(0.0, min(1.0, raw))
 
     @staticmethod
-    def _temporal_decay(node: MemoryNode, *, as_of: float, cfg: ScoringConfig) -> float:
+    def _temporal_decay(
+        node: MemoryNode,
+        *,
+        as_of: float,
+        cfg: ScoringConfig,
+        has_query: bool = True,
+    ) -> float:
         age_days = max(0.0, (as_of - node.valid_from) / 86400.0)
         if node.layer == MemoryLayer.WORKING:
             half_life = cfg.half_life_days_working
+            floor = cfg.min_temporal_decay
         elif node.layer == MemoryLayer.SEMANTIC:
             half_life = cfg.half_life_days_semantic
+            floor = cfg.min_temporal_decay_semantic if has_query else cfg.min_temporal_decay
         else:
             half_life = cfg.half_life_days_episodic
+            floor = cfg.min_temporal_decay_episodic if has_query else cfg.min_temporal_decay
         if half_life <= 0.0:
             return 1.0
-        decay = math.exp(-math.log(2.0) * age_days / half_life)
-        return max(cfg.min_temporal_decay, min(1.0, decay))
+        raw_decay = math.exp(-math.log(2.0) * age_days / half_life)
+        scaled = floor + (1.0 - floor) * raw_decay
+        return max(floor, min(1.0, scaled))

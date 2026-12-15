@@ -146,12 +146,12 @@ class BranchManager:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 )
                 SELECT
                     ?, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 FROM nodes
                 WHERE branch = ?
                 """,
@@ -252,12 +252,12 @@ class BranchManager:
                 INSERT INTO snapshot_nodes(
                     snapshot_id, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 )
                 SELECT
                     ?, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 FROM nodes
                 WHERE branch = ?
                 """,
@@ -360,12 +360,12 @@ class BranchManager:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 )
                 SELECT
                     ?, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 FROM snapshot_nodes
                 WHERE snapshot_id = ?
                 """,

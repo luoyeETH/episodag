@@ -23,26 +23,84 @@ from episodag.models import (
     now_utc,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_FTS_ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+_CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
+_CJK_QUERY_STOP_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "为什",
+        "什么",
+        "怎么",
+        "怎样",
+        "如何",
+        "哪个",
+        "哪些",
+        "是否",
+        "可以",
+        "一下",
+        "一个",
+        "我们",
+        "你们",
+        "他们",
+    }
+)
+
+
+def extract_cjk_terms(text: str, *, include_unigrams: bool = False) -> list[str]:
+    """Extract deterministic CJK character bigrams (and optional unigrams) from ``text``."""
+    terms: list[str] = []
+    for run in _CJK_RUN_RE.findall(text):
+        n = len(run)
+        if n == 1:
+            terms.append(run)
+        else:
+            for i in range(n - 1):
+                terms.append(run[i : i + 2])
+            if include_unigrams:
+                terms.extend(run)
+    return terms
+
+
+def build_cjk_search_terms(*parts: str) -> str:
+    """Build space-separated CJK bigram/unigram search text for SQLite FTS5 indexing.
+
+    Returns ``""`` for pure ASCII/Latin inputs so English-only stores incur zero overhead.
+    """
+    combined = " ".join(p for p in parts if p)
+    if not _CJK_RUN_RE.search(combined):
+        return ""
+    tokens = list(dict.fromkeys(extract_cjk_terms(combined, include_unigrams=True)))
+    return " ".join(tokens)
 
 
 def sanitize_fts_query(query: str) -> str:
-    """Convert arbitrary user text into a safe SQLite FTS5 MATCH expression."""
-    tokens = _FTS_TOKEN_RE.findall(query.lower())
-    if not tokens:
-        return ""
+    """Convert arbitrary multilingual user text into a safe SQLite FTS5 MATCH expression."""
+    ascii_tokens = _FTS_ASCII_TOKEN_RE.findall(query.lower())
+    cjk_bigrams = extract_cjk_terms(query, include_unigrams=False)
+
     seen: list[str] = []
     seen_set: set[str] = set()
-    for tok in tokens:
+
+    for tok in ascii_tokens:
         if len(tok) == 1 and not tok.isdigit():
             continue
         if tok not in seen_set:
             seen_set.add(tok)
             seen.append(f'"{tok}"')
+
+    filtered_cjk = [t for t in cjk_bigrams if t not in _CJK_QUERY_STOP_BIGRAMS]
+    use_cjk = filtered_cjk if (filtered_cjk or seen) else cjk_bigrams
+    for tok in use_cjk:
+        if tok not in seen_set:
+            seen_set.add(tok)
+            seen.append(f'"{tok}"')
+
     if not seen:
-        seen = [f'"{tok}"' for tok in dict.fromkeys(tokens)]
+        fallback = list(dict.fromkeys([*ascii_tokens, *cjk_bigrams]))
+        seen = [f'"{tok}"' for tok in fallback]
+    if not seen:
+        return ""
     return " OR ".join(seen[:32])
 
 
@@ -172,6 +230,8 @@ class Storage:
             self._apply_migration_v1()
         if current < 2:
             self._apply_migration_v2()
+        if current < 3:
+            self._apply_migration_v3()
 
     def _apply_migration_v1(self) -> None:
         ddl_statements = [
@@ -387,6 +447,104 @@ class Storage:
                 (now,),
             )
 
+    def _apply_migration_v3(self) -> None:
+        with self.transaction():
+            node_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            if "search_terms" not in node_cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN search_terms TEXT NOT NULL DEFAULT ''"
+                )
+
+            snap_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(snapshot_nodes)").fetchall()
+            }
+            if "search_terms" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshot_nodes ADD COLUMN search_terms TEXT NOT NULL DEFAULT ''"
+                )
+
+            # Drop legacy triggers and FTS5 table before rebuilding with search_terms column.
+            self._conn.execute("DROP TRIGGER IF EXISTS nodes_ai")
+            self._conn.execute("DROP TRIGGER IF EXISTS nodes_ad")
+            self._conn.execute("DROP TRIGGER IF EXISTS nodes_au")
+            self._conn.execute("DROP TABLE IF EXISTS nodes_fts")
+
+            # Backfill CJK search terms for any pre-existing v2 rows.
+            existing_rows = self._conn.execute(
+                "SELECT id, content, subject, predicate, value, tags_text FROM nodes"
+            ).fetchall()
+            updates: list[tuple[str, int]] = []
+            for row in existing_rows:
+                st = build_cjk_search_terms(
+                    str(row["content"]),
+                    str(row["subject"]),
+                    str(row["predicate"]),
+                    str(row["value"]),
+                    str(row["tags_text"]),
+                )
+                if st:
+                    updates.append((st, int(row["id"])))
+            if updates:
+                self._conn.executemany(
+                    "UPDATE nodes SET search_terms = ? WHERE id = ?",
+                    updates,
+                )
+
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                    content,
+                    subject,
+                    predicate,
+                    value,
+                    tags_text,
+                    search_terms,
+                    content='nodes',
+                    content_rowid='id',
+                    tokenize='porter unicode61'
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TRIGGER nodes_ai AFTER INSERT ON nodes BEGIN
+                    INSERT INTO nodes_fts(rowid, content, subject, predicate, value, tags_text, search_terms)
+                    VALUES (new.id, new.content, new.subject, new.predicate, new.value, new.tags_text, new.search_terms);
+                END
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TRIGGER nodes_ad AFTER DELETE ON nodes BEGIN
+                    INSERT INTO nodes_fts(nodes_fts, rowid, content, subject, predicate, value, tags_text, search_terms)
+                    VALUES ('delete', old.id, old.content, old.subject, old.predicate, old.value, old.tags_text, old.search_terms);
+                END
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TRIGGER nodes_au AFTER UPDATE ON nodes BEGIN
+                    INSERT INTO nodes_fts(nodes_fts, rowid, content, subject, predicate, value, tags_text, search_terms)
+                    VALUES ('delete', old.id, old.content, old.subject, old.predicate, old.value, old.tags_text, old.search_terms);
+                    INSERT INTO nodes_fts(rowid, content, subject, predicate, value, tags_text, search_terms)
+                    VALUES (new.id, new.content, new.subject, new.predicate, new.value, new.tags_text, new.search_terms);
+                END
+                """
+            )
+            self._conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES ('rebuild')")
+            now = now_utc()
+            self._conn.execute(
+                """
+                INSERT INTO schema_migrations(version, applied_at, description)
+                VALUES (3, ?, 'Multilingual CJK FTS5 search_terms indexing')
+                """,
+                (now,),
+            )
+
     def get_kv(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row is not None else default
@@ -418,6 +576,9 @@ class Storage:
         self.ensure_branch_exists(node.branch)
         tags_json = json.dumps(list(node.tags), ensure_ascii=True)
         tags_text = " ".join(node.tags)
+        search_terms = build_cjk_search_terms(
+            node.content, node.subject, node.predicate, node.value, tags_text
+        )
         meta_json = json.dumps(node.metadata, sort_keys=True, ensure_ascii=True)
         with self.transaction():
             self._conn.execute(
@@ -425,9 +586,9 @@ class Storage:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(branch, node_id) DO UPDATE SET
                     layer = excluded.layer,
                     content = excluded.content,
@@ -442,6 +603,7 @@ class Storage:
                     recorded_at = excluded.recorded_at,
                     tags_json = excluded.tags_json,
                     tags_text = excluded.tags_text,
+                    search_terms = excluded.search_terms,
                     metadata_json = excluded.metadata_json,
                     content_hash = excluded.content_hash,
                     superseded_by = excluded.superseded_by
@@ -462,6 +624,7 @@ class Storage:
                     node.recorded_at,
                     tags_json,
                     tags_text,
+                    search_terms,
                     meta_json,
                     node.content_hash,
                     node.superseded_by,
@@ -476,38 +639,43 @@ class Storage:
         branches = {n.branch for n in nodes}
         for b in branches:
             self.ensure_branch_exists(b)
-        rows = [
-            (
-                n.branch,
-                n.node_id,
-                n.layer.value,
-                n.content,
-                n.subject,
-                n.predicate,
-                n.value,
-                n.confidence,
-                1 if n.pinned else 0,
-                max(1, n.token_count),
-                n.valid_from,
-                n.valid_to,
-                n.recorded_at,
-                json.dumps(list(n.tags), ensure_ascii=True),
-                " ".join(n.tags),
-                json.dumps(n.metadata, sort_keys=True, ensure_ascii=True),
-                n.content_hash,
-                n.superseded_by,
+        rows = []
+        for n in nodes:
+            tags_text = " ".join(n.tags)
+            rows.append(
+                (
+                    n.branch,
+                    n.node_id,
+                    n.layer.value,
+                    n.content,
+                    n.subject,
+                    n.predicate,
+                    n.value,
+                    n.confidence,
+                    1 if n.pinned else 0,
+                    max(1, n.token_count),
+                    n.valid_from,
+                    n.valid_to,
+                    n.recorded_at,
+                    json.dumps(list(n.tags), ensure_ascii=True),
+                    tags_text,
+                    build_cjk_search_terms(
+                        n.content, n.subject, n.predicate, n.value, tags_text
+                    ),
+                    json.dumps(n.metadata, sort_keys=True, ensure_ascii=True),
+                    n.content_hash,
+                    n.superseded_by,
+                )
             )
-            for n in nodes
-        ]
         with self.transaction():
             self._conn.executemany(
                 """
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(branch, node_id) DO UPDATE SET
                     layer = excluded.layer,
                     content = excluded.content,
@@ -522,6 +690,7 @@ class Storage:
                     recorded_at = excluded.recorded_at,
                     tags_json = excluded.tags_json,
                     tags_text = excluded.tags_text,
+                    search_terms = excluded.search_terms,
                     metadata_json = excluded.metadata_json,
                     content_hash = excluded.content_hash,
                     superseded_by = excluded.superseded_by
@@ -690,7 +859,7 @@ class Storage:
             return []
         rows = self._conn.execute(
             """
-            SELECT n.*, bm25(nodes_fts, 1.0, 2.0, 1.5, 1.5, 1.2) AS bm25_rank
+            SELECT n.*, bm25(nodes_fts, 1.0, 2.0, 1.5, 1.5, 1.2, 1.0) AS bm25_rank
             FROM nodes_fts
             JOIN nodes n ON n.id = nodes_fts.rowid
             WHERE nodes_fts MATCH ? AND n.branch = ?
@@ -713,7 +882,7 @@ class Storage:
             return []
         rows = self._conn.execute(
             """
-            SELECT n.*, bm25(nodes_fts, 1.0, 2.0, 1.5, 1.5, 1.2) AS bm25_rank
+            SELECT n.*, bm25(nodes_fts, 1.0, 2.0, 1.5, 1.5, 1.2, 1.0) AS bm25_rank
             FROM nodes_fts
             JOIN nodes n ON n.id = nodes_fts.rowid
             WHERE nodes_fts MATCH ? AND n.branch != ?
