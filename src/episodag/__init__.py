@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.4.2"
 
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
