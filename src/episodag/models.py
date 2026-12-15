@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
+
+from episodag.tokenizers import (
+    BudgetMode,
+    CallableTokenizer,
+    DefaultTokenizer,
+    TiktokenTokenizer,
+    Tokenizer,
+    TokenizerMode,
+    resolve_tokenizer_info,
+)
 
 
 class MemoryLayer(str, Enum):
@@ -101,45 +109,12 @@ class SchemaMigrationError(EpisodagError):
 
 
 @runtime_checkable
-class Tokenizer(Protocol):
-    """Pluggable tokenizer interface for exact token-budget accounting."""
-
-    def count_tokens(self, text: str) -> int:
-        """Return the deterministic token count for ``text``."""
-        ...
-
-
-@runtime_checkable
 class Embedder(Protocol):
     """Optional pluggable embedding provider for hybrid semantic scoring."""
 
     def embed(self, text: str) -> Sequence[float]:
         """Return a fixed-length numeric embedding vector for ``text``."""
         ...
-
-
-_TOKEN_SPLIT_RE = re.compile(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]")
-
-
-class DefaultTokenizer:
-    """Deterministic, zero-dependency subword-approximating tokenizer.
-
-    Approximates BPE token counts closely without external vocabulary downloads:
-    short words count as 1 token, longer identifiers/words split at ~4 chars per
-    subword token, and standalone punctuation counts as 1 token.
-    """
-
-    def count_tokens(self, text: str) -> int:
-        if not text or not text.strip():
-            return 0
-        total = 0
-        for piece in _TOKEN_SPLIT_RE.findall(text):
-            n = len(piece)
-            if n <= 6:
-                total += 1
-            else:
-                total += max(1, math.ceil(n / 4.0))
-        return max(1, total)
 
 
 def now_utc() -> float:
@@ -399,12 +374,14 @@ class EvictedItem:
     reason: EvictionReason
     detail: str = ""
     branch: str = "main"
+    content: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "node_id": self.node_id,
             "layer": self.layer.value,
             "branch": self.branch,
+            "content": self.content,
             "token_cost": self.token_cost,
             "score": self.score,
             "reason": self.reason.value,
@@ -428,6 +405,13 @@ class ProvenanceReceipt:
     causal_edges: tuple[CausalEdge, ...]
     determinism_hash: str
     compile_ms: float
+    rendered_tokens: int = 0
+    content_tokens: int = 0
+    budget_mode: BudgetMode = "exact"
+    tokenizer_name: str = "default-estimated"
+    tokenizer_mode: TokenizerMode = "estimated"
+    omitted_edges: int = 0
+    trimmed_items: int = 0
 
     def evicted_by_reason(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -444,11 +428,18 @@ class ProvenanceReceipt:
             "as_of_iso": format_timestamp(self.as_of),
             "max_tokens": self.max_tokens,
             "used_tokens": self.used_tokens,
-            "remaining_tokens": self.max_tokens - self.used_tokens,
+            "rendered_tokens": self.rendered_tokens,
+            "content_tokens": self.content_tokens,
+            "remaining_tokens": max(0, self.max_tokens - self.used_tokens),
+            "budget_mode": self.budget_mode,
+            "tokenizer_name": self.tokenizer_name,
+            "tokenizer_mode": self.tokenizer_mode,
             "total_candidates": self.total_candidates,
             "packing": self.packing,
             "included_count": len(self.included),
             "evicted_count": len(self.evicted),
+            "omitted_edges": self.omitted_edges,
+            "trimmed_items": self.trimmed_items,
             "evicted_by_reason": self.evicted_by_reason(),
             "included": [item.to_dict() for item in self.included],
             "evicted": [item.to_dict() for item in self.evicted],
@@ -468,16 +459,157 @@ class ContextBundle:
     receipt: ProvenanceReceipt
     max_tokens: int
     used_tokens: int
+    rendered_tokens: int = 0
+    content_tokens: int = 0
+    budget_mode: BudgetMode = "exact"
+    tokenizer_name: str = "default-estimated"
+    tokenizer_mode: TokenizerMode = "estimated"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "text": self.text,
             "max_tokens": self.max_tokens,
             "used_tokens": self.used_tokens,
+            "rendered_tokens": self.rendered_tokens,
+            "content_tokens": self.content_tokens,
+            "budget_mode": self.budget_mode,
+            "tokenizer_name": self.tokenizer_name,
+            "tokenizer_mode": self.tokenizer_mode,
             "items": [item.to_dict() for item in self.items],
             "edges": [edge.to_dict() for edge in self.edges],
             "receipt": self.receipt.to_dict(),
         }
+
+
+@dataclass(frozen=True)
+class QueryExplainSelected:
+    """Human-readable explanation entry for a memory selected by a query."""
+
+    node_id: str
+    memory: str
+    layer: MemoryLayer
+    score: float
+    token_cost: int
+    reason: str
+    causal_anchor_id: str | None = None
+    score_breakdown: ScoreBreakdown | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "node_id": self.node_id,
+            "memory": self.memory,
+            "layer": self.layer.value,
+            "score": round(self.score, 4),
+            "token_cost": self.token_cost,
+            "reason": self.reason,
+        }
+        if self.causal_anchor_id is not None:
+            data["causal_anchor_id"] = self.causal_anchor_id
+        if self.score_breakdown is not None:
+            data["score_breakdown"] = self.score_breakdown.to_dict()
+        return data
+
+
+@dataclass(frozen=True)
+class QueryExplainExcluded:
+    """Human-readable explanation entry for a candidate memory excluded from a query."""
+
+    node_id: str
+    memory: str
+    layer: MemoryLayer
+    branch: str
+    score: float
+    token_cost: int
+    reason: EvictionReason
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "memory": self.memory,
+            "layer": self.layer.value,
+            "branch": self.branch,
+            "score": round(self.score, 4),
+            "token_cost": self.token_cost,
+            "reason": self.reason.value,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class QueryExplanation:
+    """Developer-facing explanation of why memories were selected or excluded for a query."""
+
+    query: str
+    branch: str
+    as_of: float
+    budget: int
+    used_tokens: int
+    rendered_tokens: int
+    content_tokens: int
+    budget_mode: BudgetMode
+    tokenizer_name: str
+    tokenizer_mode: TokenizerMode
+    determinism_hash: str
+    selected: tuple[QueryExplainSelected, ...]
+    excluded: tuple[QueryExplainExcluded, ...]
+    causal_edges: tuple[CausalEdge, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "query": self.query,
+            "branch": self.branch,
+            "as_of": self.as_of,
+            "as_of_iso": format_timestamp(self.as_of),
+            "budget": self.budget,
+            "used_tokens": self.used_tokens,
+            "rendered_tokens": self.rendered_tokens,
+            "content_tokens": self.content_tokens,
+            "budget_mode": self.budget_mode,
+            "tokenizer_name": self.tokenizer_name,
+            "tokenizer_mode": self.tokenizer_mode,
+            "determinism_hash": self.determinism_hash,
+            "selected_count": len(self.selected),
+            "excluded_count": len(self.excluded),
+            "selected": [item.to_dict() for item in self.selected],
+            "excluded": [item.to_dict() for item in self.excluded],
+            "causal_edges": [edge.to_dict() for edge in self.causal_edges],
+        }
+
+    def format_text(self) -> str:
+        """Render a clean, human-scannable YAML-style retrieval explanation."""
+        lines = [
+            f"query: {self.query}",
+            f"branch: {self.branch}",
+            f"budget: {self.budget}",
+            f"used_tokens: {self.used_tokens} (rendered={self.rendered_tokens}, content={self.content_tokens}, mode={self.budget_mode}, tokenizer={self.tokenizer_name}/{self.tokenizer_mode})",
+            "",
+            "selected:",
+        ]
+        if not self.selected:
+            lines.append("  []")
+        else:
+            for item in self.selected:
+                lines.append(f"  - memory: {item.memory}")
+                lines.append(f"    node_id: {item.node_id}")
+                lines.append(f"    score: {item.score:.4f}")
+                lines.append(f"    tokens: {item.token_cost}")
+                lines.append(f"    reason: {item.reason}")
+                if item.causal_anchor_id:
+                    lines.append(f"    causal_anchor: {item.causal_anchor_id}")
+        lines.append("")
+        lines.append("excluded:")
+        if not self.excluded:
+            lines.append("  []")
+        else:
+            for ex in self.excluded:
+                label = ex.memory if ex.memory else ex.node_id
+                lines.append(f"  - memory: {label}")
+                lines.append(f"    node_id: {ex.node_id}")
+                lines.append(f"    reason: {ex.reason.value}")
+                if ex.detail:
+                    lines.append(f"    detail: {ex.detail}")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True)

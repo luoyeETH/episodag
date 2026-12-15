@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
 
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
@@ -14,6 +14,8 @@ from episodag.models import (
     BranchDiff,
     BranchError,
     BranchInfo,
+    BudgetMode,
+    CallableTokenizer,
     CausalEdge,
     CompiledItem,
     ContextBundle,
@@ -35,11 +37,16 @@ from episodag.models import (
     NodeModification,
     NodeNotFoundError,
     ProvenanceReceipt,
+    QueryExplainExcluded,
+    QueryExplainSelected,
+    QueryExplanation,
     SchemaMigrationError,
     ScoreBreakdown,
     SnapshotInfo,
     StoreStats,
+    TiktokenTokenizer,
     Tokenizer,
+    TokenizerMode,
 )
 from episodag.scoring import HybridScorer, ScoredCandidate, ScoringConfig, TfidfCosineScorer
 from episodag.storage import SCHEMA_VERSION, Storage
@@ -49,6 +56,8 @@ __all__ = [
     "BranchError",
     "BranchInfo",
     "BranchManager",
+    "BudgetMode",
+    "CallableTokenizer",
     "CausalEdge",
     "CausalGraph",
     "CompiledItem",
@@ -77,6 +86,9 @@ __all__ = [
     "NodeNotFoundError",
     "PackingMode",
     "ProvenanceReceipt",
+    "QueryExplainExcluded",
+    "QueryExplainSelected",
+    "QueryExplanation",
     "SCHEMA_VERSION",
     "SchemaMigrationError",
     "ScoreBreakdown",
@@ -86,7 +98,9 @@ __all__ = [
     "Storage",
     "StoreStats",
     "TfidfCosineScorer",
+    "TiktokenTokenizer",
     "Tokenizer",
+    "TokenizerMode",
     "__version__",
     "beliefs_contradict",
 ]

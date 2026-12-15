@@ -13,6 +13,7 @@ from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph
 from episodag.models import (
     BranchDiff,
     BranchInfo,
+    BudgetMode,
     CausalEdge,
     ContextBundle,
     DefaultTokenizer,
@@ -24,6 +25,7 @@ from episodag.models import (
     MemoryNode,
     MergeResult,
     MergeStrategy,
+    QueryExplanation,
     SnapshotInfo,
     StoreStats,
     Tokenizer,
@@ -59,7 +61,12 @@ class Episodag:
             embedder=embedder,
             config=scoring_config,
         )
-        self.compiler = ContextCompiler(self.storage, self.graph, self.scorer)
+        self.compiler = ContextCompiler(
+            self.storage,
+            self.graph,
+            self.scorer,
+            tokenizer=self.tokenizer,
+        )
         self.branches = BranchManager(self.storage, self.graph)
 
     def close(self) -> None:
@@ -389,6 +396,40 @@ class Episodag:
             max_depth=max_depth,
         )
 
+    def explain_query(
+        self,
+        query: str,
+        *,
+        max_tokens: int = 2048,
+        branch: str | None = None,
+        as_of: TimestampInput = None,
+        recorded_as_of: TimestampInput = None,
+        include_causal_deps: bool = True,
+        max_causal_depth: int = 2,
+        min_score: float = 0.0,
+        layers: Sequence[MemoryLayer | str] | None = None,
+        packing: PackingMode = "knapsack",
+        budget_mode: BudgetMode = "exact",
+        audit_other_branches: bool = True,
+        scoring_config: ScoringConfig | None = None,
+    ) -> QueryExplanation:
+        """Explain why each memory was selected or excluded for a natural-language query."""
+        return self.compiler.explain_query(
+            query,
+            max_tokens=max_tokens,
+            branch=self._resolve_branch(branch),
+            as_of=parse_timestamp(as_of),
+            recorded_as_of=parse_timestamp(recorded_as_of),
+            include_causal_deps=include_causal_deps,
+            max_causal_depth=max_causal_depth,
+            min_score=min_score,
+            layers=layers,
+            packing=packing,
+            budget_mode=budget_mode,
+            audit_other_branches=audit_other_branches,
+            scoring_config=scoring_config,
+        )
+
     def compile(
         self,
         query: str,
@@ -402,6 +443,7 @@ class Episodag:
         min_score: float = 0.0,
         layers: Sequence[MemoryLayer | str] | None = None,
         packing: PackingMode = "knapsack",
+        budget_mode: BudgetMode = "exact",
         audit_other_branches: bool = True,
         scoring_config: ScoringConfig | None = None,
     ) -> ContextBundle:
@@ -417,6 +459,7 @@ class Episodag:
             min_score=min_score,
             layers=layers,
             packing=packing,
+            budget_mode=budget_mode,
             audit_other_branches=audit_other_branches,
             scoring_config=scoring_config,
         )

@@ -1,4 +1,4 @@
-"""Deterministic token-budget context compiler with exact provenance receipts."""
+"""Deterministic token-budget context compiler with strict post-render verification."""
 
 from __future__ import annotations
 
@@ -9,16 +9,24 @@ from typing import Literal
 
 from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph
 from episodag.models import (
+    BudgetMode,
     CausalEdge,
     CompiledItem,
     ContextBundle,
+    DefaultTokenizer,
+    EdgeType,
     EvictedItem,
     EvictionReason,
     MemoryLayer,
     MemoryNode,
     ProvenanceReceipt,
+    QueryExplainExcluded,
+    QueryExplainSelected,
+    QueryExplanation,
+    Tokenizer,
     canonical_json,
     now_utc,
+    resolve_tokenizer_info,
 )
 from episodag.scoring import HybridScorer, ScoredCandidate, ScoringConfig, tokenize_terms
 from episodag.storage import Storage
@@ -26,6 +34,14 @@ from episodag.storage import Storage
 PackingMode = Literal["knapsack", "greedy"]
 
 _KNAPSACK_DP_CELL_LIMIT = 250_000
+
+_EDGE_RENDER_PRIORITY: dict[EdgeType, int] = {
+    EdgeType.CAUSED_BY: 0,
+    EdgeType.DERIVED_FROM: 1,
+    EdgeType.SUPERSEDES: 2,
+    EdgeType.SUPPORTS: 3,
+    EdgeType.CONTRADICTS: 4,
+}
 
 
 class ContextCompiler:
@@ -36,10 +52,12 @@ class ContextCompiler:
         storage: Storage,
         graph: CausalGraph,
         scorer: HybridScorer,
+        tokenizer: Tokenizer | None = None,
     ) -> None:
         self._storage = storage
         self._graph = graph
         self._scorer = scorer
+        self._tokenizer: Tokenizer = tokenizer or DefaultTokenizer()
 
     def compile(
         self,
@@ -54,19 +72,34 @@ class ContextCompiler:
         min_score: float = 0.0,
         layers: Sequence[MemoryLayer | str] | None = None,
         packing: PackingMode = "knapsack",
+        budget_mode: BudgetMode = "exact",
         audit_other_branches: bool = True,
         scoring_config: ScoringConfig | None = None,
     ) -> ContextBundle:
-        """Deterministically compile a token-bounded context bundle and provenance receipt."""
+        """Deterministically compile a token-bounded context bundle and provenance receipt.
+
+        In ``budget_mode="exact"`` (default), every item's rendered framing (header,
+        structured triple, newline) and rendered ``[edge]`` lines are counted using the
+        active ``Tokenizer`` and verified via a final recount of ``bundle.text`` with
+        automatic deterministic trimming so ``tokenizer.count_tokens(bundle.text) <= max_tokens``
+        always holds.
+
+        In ``budget_mode="estimated"``, packing runs in a fast single pass using stored
+        per-node content token estimates while still reporting ``rendered_tokens`` in
+        the returned receipt.
+        """
         if max_tokens < 0:
             raise ValueError(f"max_tokens must be non-negative, got {max_tokens}")
         if packing not in ("knapsack", "greedy"):
             raise ValueError(f"Unsupported packing strategy: {packing!r}")
+        if budget_mode not in ("exact", "estimated"):
+            raise ValueError(f"Unsupported budget_mode: {budget_mode!r}")
 
         t0 = time.perf_counter()
         self._storage.ensure_branch_exists(branch)
         effective_as_of = as_of if as_of is not None else now_utc()
         cfg = scoring_config or self._scorer.config
+        tokenizer_name, tokenizer_mode = resolve_tokenizer_info(self._tokenizer)
 
         allowed_layers: frozenset[MemoryLayer] | None = None
         if layers is not None:
@@ -96,6 +129,7 @@ class ContextCompiler:
                         node_id=node.node_id,
                         layer=node.layer,
                         branch=node.branch,
+                        content=node.content,
                         token_cost=max(1, node.token_count),
                         score=0.0,
                         reason=EvictionReason.NOT_YET_VALID,
@@ -114,6 +148,7 @@ class ContextCompiler:
                         node_id=node.node_id,
                         layer=node.layer,
                         branch=node.branch,
+                        content=node.content,
                         token_cost=max(1, node.token_count),
                         score=0.0,
                         reason=EvictionReason.SUPERSEDED,
@@ -127,6 +162,7 @@ class ContextCompiler:
                         node_id=node.node_id,
                         layer=node.layer,
                         branch=node.branch,
+                        content=node.content,
                         token_cost=max(1, node.token_count),
                         score=0.0,
                         reason=EvictionReason.LAYER_EXCLUDED,
@@ -174,36 +210,59 @@ class ContextCompiler:
             ):
                 _classify_branch_node(node)
 
-        # 1e. Pull causal ancestors of lexical/pinned seeds so causal prerequisites are scored.
-        if include_causal_deps and active_by_id and max_causal_depth > 0:
-            seed_ids = sorted(
-                active_by_id.keys(),
-                key=lambda nid: (
-                    0 if active_by_id[nid].pinned else 1,
-                    bm25_raw_by_id.get(nid, 1e9),
-                    nid,
-                ),
-            )[: cfg.causal_seed_count]
-            anc_map = self._graph.batch_ancestor_distances(
-                seed_ids,
+        # 1e. Pull causal ancestors & superseded predecessors of active candidates for scoring/auditing.
+        if active_by_id:
+            if include_causal_deps and max_causal_depth > 0:
+                seed_ids = sorted(
+                    active_by_id.keys(),
+                    key=lambda nid: (
+                        0 if active_by_id[nid].pinned else 1,
+                        bm25_raw_by_id.get(nid, 1e9),
+                        nid,
+                    ),
+                )[: cfg.causal_seed_count]
+                anc_map = self._graph.batch_ancestor_distances(
+                    seed_ids,
+                    branch=branch,
+                    max_depth=max_causal_depth,
+                    edge_types=CAUSAL_CHAIN_EDGE_TYPES,
+                )
+                missing_anc_ids = sorted(
+                    {
+                        anc_id
+                        for dist_map in anc_map.values()
+                        for anc_id in dist_map
+                        if anc_id not in active_by_id
+                    }
+                )
+                if missing_anc_ids:
+                    anc_nodes = self._storage.get_nodes_by_ids(missing_anc_ids, branch=branch)
+                    for anc_id in missing_anc_ids:
+                        anc_node = anc_nodes.get(anc_id)
+                        if anc_node is not None:
+                            _classify_branch_node(anc_node)
+
+            # Audit beliefs directly superseded by active candidates so explain_query / receipt
+            # surfaces superseded lineage even when the obsolete wording wasn't in the query.
+            sup_edges = self._storage.get_edges_from_many(
+                sorted(active_by_id.keys()),
                 branch=branch,
-                max_depth=max_causal_depth,
-                edge_types=CAUSAL_CHAIN_EDGE_TYPES,
+                edge_types=(EdgeType.SUPERSEDES,),
             )
-            missing_anc_ids = sorted(
+            missing_sup_ids = sorted(
                 {
-                    anc_id
-                    for dist_map in anc_map.values()
-                    for anc_id in dist_map
-                    if anc_id not in active_by_id
+                    e.target_id
+                    for e in sup_edges
+                    if e.target_id not in active_by_id
+                    and (branch, e.target_id) not in evicted_keys
                 }
             )
-            if missing_anc_ids:
-                anc_nodes = self._storage.get_nodes_by_ids(missing_anc_ids, branch=branch)
-                for anc_id in missing_anc_ids:
-                    anc_node = anc_nodes.get(anc_id)
-                    if anc_node is not None:
-                        _classify_branch_node(anc_node)
+            if missing_sup_ids:
+                sup_nodes = self._storage.get_nodes_by_ids(missing_sup_ids, branch=branch)
+                for sid in missing_sup_ids:
+                    s_node = sup_nodes.get(sid)
+                    if s_node is not None:
+                        _classify_branch_node(s_node)
 
         # 1f. Audit query-matching nodes that live only on other branches.
         if audit_other_branches and has_query_terms and self._storage.branch_count() > 1:
@@ -224,6 +283,7 @@ class ContextCompiler:
                         node_id=node.node_id,
                         layer=node.layer,
                         branch=node.branch,
+                        content=node.content,
                         token_cost=max(1, node.token_count),
                         score=0.0,
                         reason=EvictionReason.BRANCH_EXCLUDED,
@@ -242,6 +302,30 @@ class ContextCompiler:
         )
         scored_by_id: dict[str, ScoredCandidate] = {sc.node.node_id: sc for sc in scored_list}
 
+        # 2b. Precompute per-candidate packing token costs (rendered line vs content estimate).
+        if budget_mode == "exact":
+            nl_overhead = max(
+                0,
+                self._tokenizer.count_tokens("a\nb")
+                - self._tokenizer.count_tokens("a")
+                - self._tokenizer.count_tokens("b"),
+            )
+            line_cost_by_id: dict[str, int] = {
+                sc.node.node_id: self._rendered_line_tokens(sc.node)
+                for sc in scored_list
+            }
+            pack_cost_by_id: dict[str, int] = {
+                nid: cost + nl_overhead for nid, cost in line_cost_by_id.items()
+            }
+            effective_budget = max_tokens + nl_overhead if max_tokens > 0 else 0
+        else:
+            nl_overhead = 0
+            line_cost_by_id = {
+                sc.node.node_id: max(1, sc.node.token_count) for sc in scored_list
+            }
+            pack_cost_by_id = dict(line_cost_by_id)
+            effective_budget = max_tokens
+
         # 3. Partition pinned, low-score, and packable candidates.
         pinned_candidates: list[ScoredCandidate] = []
         packable_candidates: list[ScoredCandidate] = []
@@ -255,28 +339,31 @@ class ContextCompiler:
             else:
                 packable_candidates.append(sc)
 
-        # 4. Pack within strict max_tokens ceiling.
+        # 4. Pack within strict budget ceiling.
         selected_map: dict[str, CompiledItem] = {}
-        used_tokens = 0
+        used_pack_tokens = 0
 
         # 4a. Pinned items have highest priority, still respecting max_tokens strictly.
         for sc in pinned_candidates:
-            cost = max(1, sc.node.token_count)
-            if used_tokens + cost <= max_tokens:
-                selected_map[sc.node.node_id] = CompiledItem(
+            nid = sc.node.node_id
+            line_cost = line_cost_by_id[nid]
+            pack_cost = pack_cost_by_id[nid]
+            if effective_budget > 0 and used_pack_tokens + pack_cost <= effective_budget:
+                selected_map[nid] = CompiledItem(
                     node=sc.node,
-                    token_cost=cost,
+                    token_cost=line_cost,
                     score=sc.score,
                     reason="pinned",
                 )
-                used_tokens += cost
+                used_pack_tokens += pack_cost
             else:
                 _record_eviction(
                     EvictedItem(
-                        node_id=sc.node.node_id,
+                        node_id=nid,
                         layer=sc.node.layer,
                         branch=sc.node.branch,
-                        token_cost=cost,
+                        content=sc.node.content,
+                        token_cost=line_cost,
                         score=sc.score.final_score,
                         reason=EvictionReason.BUDGET_EXCEEDED,
                         detail="pinned node exceeds remaining token budget",
@@ -284,31 +371,40 @@ class ContextCompiler:
                 )
 
         # 4b. Pack non-pinned eligible candidates with chosen packing algorithm.
-        remaining_budget = max_tokens - used_tokens
+        remaining_budget = effective_budget - used_pack_tokens
         if packable_candidates and remaining_budget > 0:
             if packing == "knapsack":
-                chosen = self._pack_knapsack(packable_candidates, remaining_budget)
+                chosen = self._pack_knapsack(
+                    packable_candidates, remaining_budget, pack_cost_by_id
+                )
             else:
-                chosen = self._pack_greedy(packable_candidates, remaining_budget)
+                chosen = self._pack_greedy(
+                    packable_candidates, remaining_budget, pack_cost_by_id
+                )
             for sc in chosen:
-                cost = max(1, sc.node.token_count)
-                selected_map[sc.node.node_id] = CompiledItem(
+                nid = sc.node.node_id
+                line_cost = line_cost_by_id[nid]
+                pack_cost = pack_cost_by_id[nid]
+                selected_map[nid] = CompiledItem(
                     node=sc.node,
-                    token_cost=cost,
+                    token_cost=line_cost,
                     score=sc.score,
                     reason="ranked",
                 )
-                used_tokens += cost
+                used_pack_tokens += pack_cost
 
         # 4c. Pull in causal prerequisites of selected items where budget allows.
         if include_causal_deps and selected_map and max_causal_depth > 0:
-            used_tokens = self._pull_causal_dependencies(
+            used_pack_tokens = self._pull_causal_dependencies(
                 selected_map=selected_map,
                 scored_by_id=scored_by_id,
                 branch=branch,
-                max_tokens=max_tokens,
-                used_tokens=used_tokens,
+                effective_budget=effective_budget,
+                used_pack_tokens=used_pack_tokens,
                 max_causal_depth=max_causal_depth,
+                budget_mode=budget_mode,
+                nl_overhead=nl_overhead,
+                line_cost_by_id=line_cost_by_id,
             )
 
         # 4d. Account for every unselected active candidate cleanly in receipt.evicted.
@@ -316,13 +412,14 @@ class ContextCompiler:
             nid = sc.node.node_id
             if nid in selected_map:
                 continue
-            cost = max(1, sc.node.token_count)
+            cost = line_cost_by_id[nid]
             if nid in low_score_candidates:
                 _record_eviction(
                     EvictedItem(
                         node_id=nid,
                         layer=sc.node.layer,
                         branch=sc.node.branch,
+                        content=sc.node.content,
                         token_cost=cost,
                         score=sc.score.final_score,
                         reason=EvictionReason.LOW_SCORE,
@@ -330,29 +427,130 @@ class ContextCompiler:
                     )
                 )
             else:
+                rem = max(0, effective_budget - used_pack_tokens)
                 _record_eviction(
                     EvictedItem(
                         node_id=nid,
                         layer=sc.node.layer,
                         branch=sc.node.branch,
+                        content=sc.node.content,
                         token_cost=cost,
                         score=sc.score.final_score,
                         reason=EvictionReason.BUDGET_EXCEEDED,
-                        detail=f"requires {cost} tokens; remaining budget {max_tokens - used_tokens}",
+                        detail=f"requires {cost} tokens; remaining budget {rem}",
                     )
                 )
 
-        # 5. Finalize deterministic ordering, causal edges, rendered bundle, and provenance hash.
-        ordered_included = tuple(
-            sorted(
-                selected_map.values(),
-                key=lambda item: (
-                    0 if item.node.pinned else 1,
-                    -item.score.final_score,
-                    item.node.node_id,
+        # 5. Finalize deterministic ordering, post-render verification/trim, edges, and hash.
+        selected_list = sorted(
+            selected_map.values(),
+            key=lambda item: (
+                0 if item.node.pinned else 1,
+                -item.score.final_score,
+                item.node.node_id,
+            ),
+        )
+        trimmed_items = 0
+        omitted_edges = 0
+
+        if budget_mode == "exact":
+            selected_list = self._sanitize_causal_anchors(selected_list)
+            items_text = self._render_items(selected_list)
+            actual_items_tokens = self._count_rendered(items_text)
+
+            # Second-pass verification: trim deterministically if rendered text exceeds max_tokens
+            # (e.g. non-additive BPE merges, newline boundaries, or cause_of header growth).
+            while actual_items_tokens > max_tokens and selected_list:
+                victim = min(
+                    selected_list,
+                    key=lambda it: (
+                        1 if it.node.pinned else 0,
+                        it.score.final_score,
+                        -it.token_cost,
+                        it.node.node_id,
+                    ),
+                )
+                selected_list = [
+                    it for it in selected_list if it.node.node_id != victim.node.node_id
+                ]
+                trimmed_items += 1
+                _record_eviction(
+                    EvictedItem(
+                        node_id=victim.node.node_id,
+                        layer=victim.node.layer,
+                        branch=victim.node.branch,
+                        content=victim.node.content,
+                        token_cost=victim.token_cost,
+                        score=victim.score.final_score,
+                        reason=EvictionReason.BUDGET_EXCEEDED,
+                        detail=(
+                            f"trimmed in post-render budget verification "
+                            f"({actual_items_tokens} > {max_tokens})"
+                        ),
+                    )
+                )
+                selected_list = self._sanitize_causal_anchors(selected_list)
+                items_text = self._render_items(selected_list)
+                actual_items_tokens = self._count_rendered(items_text)
+
+            # Refresh each kept item's exact rendered line cost.
+            ordered_included = tuple(
+                CompiledItem(
+                    node=it.node,
+                    token_cost=self._rendered_line_tokens(
+                        it.node,
+                        reason=it.reason,
+                        causal_anchor_id=it.causal_anchor_id,
+                    ),
+                    score=it.score,
+                    reason=it.reason,
+                    causal_anchor_id=it.causal_anchor_id,
+                )
+                for it in selected_list
+            )
+
+            included_ids = [item.node.node_id for item in ordered_included]
+            candidate_edges = sorted(
+                self._storage.get_edges_between(included_ids, branch=branch),
+                key=lambda e: (
+                    _EDGE_RENDER_PRIORITY.get(e.edge_type, 99),
+                    e.source_id,
+                    e.target_id,
+                    e.edge_type.value,
+                    e.edge_id,
                 ),
             )
-        )
+            current_text = items_text
+            kept_edges: list[CausalEdge] = []
+            for edge in candidate_edges:
+                edge_line = self._render_edge_line(edge)
+                trial_text = f"{current_text}\n{edge_line}" if current_text else edge_line
+                if self._count_rendered(trial_text) <= max_tokens:
+                    current_text = trial_text
+                    kept_edges.append(edge)
+                else:
+                    omitted_edges += 1
+
+            bundle_edges = tuple(kept_edges)
+            rendered_text = current_text
+            rendered_tokens = self._count_rendered(rendered_text)
+            assert rendered_tokens <= max_tokens, (
+                f"Rendered token ceiling exceeded: {rendered_tokens} > {max_tokens}"
+            )
+            content_tokens = sum(max(1, item.node.token_count) for item in ordered_included)
+            used_tokens = rendered_tokens
+        else:
+            ordered_included = tuple(selected_list)
+            content_tokens = sum(item.token_cost for item in ordered_included)
+            assert content_tokens <= max_tokens, (
+                f"Estimated content token ceiling exceeded: {content_tokens} > {max_tokens}"
+            )
+            included_ids = [item.node.node_id for item in ordered_included]
+            bundle_edges = tuple(self._storage.get_edges_between(included_ids, branch=branch))
+            rendered_text = self._render_context(ordered_included, bundle_edges)
+            rendered_tokens = self._count_rendered(rendered_text)
+            used_tokens = content_tokens
+
         ordered_evicted = tuple(
             sorted(
                 evicted,
@@ -360,22 +558,18 @@ class ContextCompiler:
             )
         )
 
-        # Hard accounting invariant checks.
-        recomputed_tokens = sum(item.token_cost for item in ordered_included)
-        assert recomputed_tokens == used_tokens, "Token accounting mismatch"
-        assert used_tokens <= max_tokens, f"Token ceiling exceeded: {used_tokens} > {max_tokens}"
-
-        included_ids = [item.node.node_id for item in ordered_included]
-        bundle_edges = tuple(self._storage.get_edges_between(included_ids, branch=branch))
-        rendered_text = self._render_context(ordered_included, bundle_edges)
-
         determinism_hash = self._compute_determinism_hash(
             query=query,
             branch=branch,
             as_of=effective_as_of,
             max_tokens=max_tokens,
             used_tokens=used_tokens,
+            rendered_tokens=rendered_tokens,
+            content_tokens=content_tokens,
             packing=packing,
+            budget_mode=budget_mode,
+            tokenizer_name=tokenizer_name,
+            tokenizer_mode=tokenizer_mode,
             included=ordered_included,
             evicted=ordered_evicted,
             edges=bundle_edges,
@@ -389,6 +583,11 @@ class ContextCompiler:
             as_of=effective_as_of,
             max_tokens=max_tokens,
             used_tokens=used_tokens,
+            rendered_tokens=rendered_tokens,
+            content_tokens=content_tokens,
+            budget_mode=budget_mode,
+            tokenizer_name=tokenizer_name,
+            tokenizer_mode=tokenizer_mode,
             total_candidates=len(ordered_included) + len(ordered_evicted),
             packing=packing,
             included=ordered_included,
@@ -396,6 +595,8 @@ class ContextCompiler:
             causal_edges=bundle_edges,
             determinism_hash=determinism_hash,
             compile_ms=compile_ms,
+            omitted_edges=omitted_edges,
+            trimmed_items=trimmed_items,
         )
         return ContextBundle(
             text=rendered_text,
@@ -404,18 +605,166 @@ class ContextCompiler:
             receipt=receipt,
             max_tokens=max_tokens,
             used_tokens=used_tokens,
+            rendered_tokens=rendered_tokens,
+            content_tokens=content_tokens,
+            budget_mode=budget_mode,
+            tokenizer_name=tokenizer_name,
+            tokenizer_mode=tokenizer_mode,
         )
+
+    def explain_query(
+        self,
+        query: str,
+        *,
+        max_tokens: int = 2048,
+        branch: str = "main",
+        as_of: float | None = None,
+        recorded_as_of: float | None = None,
+        include_causal_deps: bool = True,
+        max_causal_depth: int = 2,
+        min_score: float = 0.0,
+        layers: Sequence[MemoryLayer | str] | None = None,
+        packing: PackingMode = "knapsack",
+        budget_mode: BudgetMode = "exact",
+        audit_other_branches: bool = True,
+        scoring_config: ScoringConfig | None = None,
+    ) -> QueryExplanation:
+        """Explain why each memory was selected or excluded for a retrieval query."""
+        bundle = self.compile(
+            query,
+            max_tokens=max_tokens,
+            branch=branch,
+            as_of=as_of,
+            recorded_as_of=recorded_as_of,
+            include_causal_deps=include_causal_deps,
+            max_causal_depth=max_causal_depth,
+            min_score=min_score,
+            layers=layers,
+            packing=packing,
+            budget_mode=budget_mode,
+            audit_other_branches=audit_other_branches,
+            scoring_config=scoring_config,
+        )
+        selected = tuple(
+            QueryExplainSelected(
+                node_id=item.node.node_id,
+                memory=item.node.content,
+                layer=item.node.layer,
+                score=item.score.final_score,
+                token_cost=item.token_cost,
+                reason=self._classify_selection_reason(item),
+                causal_anchor_id=item.causal_anchor_id,
+                score_breakdown=item.score,
+            )
+            for item in bundle.items
+        )
+        excluded = tuple(
+            QueryExplainExcluded(
+                node_id=ev.node_id,
+                memory=ev.content,
+                layer=ev.layer,
+                branch=ev.branch,
+                score=ev.score,
+                token_cost=ev.token_cost,
+                reason=ev.reason,
+                detail=ev.detail,
+            )
+            for ev in bundle.receipt.evicted
+        )
+        return QueryExplanation(
+            query=query,
+            branch=bundle.receipt.branch,
+            as_of=bundle.receipt.as_of,
+            budget=bundle.max_tokens,
+            used_tokens=bundle.used_tokens,
+            rendered_tokens=bundle.rendered_tokens,
+            content_tokens=bundle.content_tokens,
+            budget_mode=bundle.budget_mode,
+            tokenizer_name=bundle.tokenizer_name,
+            tokenizer_mode=bundle.tokenizer_mode,
+            determinism_hash=bundle.receipt.determinism_hash,
+            selected=selected,
+            excluded=excluded,
+            causal_edges=bundle.edges,
+        )
+
+    @staticmethod
+    def _classify_selection_reason(item: CompiledItem) -> str:
+        if item.reason == "causal_dependency":
+            return "causal_dependency"
+        node = item.node
+        if node.pinned:
+            tag_set = {t.lower() for t in node.tags}
+            subj_low = node.subject.lower()
+            if (
+                "preference" in tag_set
+                or "user_preference" in tag_set
+                or "user" in subj_low
+                or "pref" in subj_low
+            ):
+                return "user_preference"
+            return "pinned_invariant"
+        if item.score.vector_score > 0.0:
+            return "semantic_match"
+        if node.layer == MemoryLayer.SEMANTIC and (
+            item.score.bm25_score > 0.0 or item.score.tfidf_score > 0.0
+        ):
+            return "semantic_match"
+        if item.score.bm25_score > 0.0 or item.score.tfidf_score > 0.0:
+            return "lexical_match"
+        if node.layer == MemoryLayer.WORKING:
+            return "working_context"
+        return "recent_context"
+
+    def _count_rendered(self, text: str) -> int:
+        if not text:
+            return 0
+        return max(0, int(self._tokenizer.count_tokens(text)))
+
+    def _rendered_line_tokens(
+        self,
+        node: MemoryNode,
+        *,
+        reason: str = "ranked",
+        causal_anchor_id: str | None = None,
+    ) -> int:
+        line = self._render_node_line(
+            node,
+            reason=reason,
+            causal_anchor_id=causal_anchor_id,
+        )
+        return max(1, self._count_rendered(line))
+
+    @staticmethod
+    def _sanitize_causal_anchors(items: Sequence[CompiledItem]) -> list[CompiledItem]:
+        kept_ids = {it.node.node_id for it in items}
+        cleaned: list[CompiledItem] = []
+        for it in items:
+            if it.causal_anchor_id is not None and it.causal_anchor_id not in kept_ids:
+                cleaned.append(
+                    CompiledItem(
+                        node=it.node,
+                        token_cost=it.token_cost,
+                        score=it.score,
+                        reason="pinned" if it.node.pinned else "ranked",
+                        causal_anchor_id=None,
+                    )
+                )
+            else:
+                cleaned.append(it)
+        return cleaned
 
     @staticmethod
     def _pack_greedy(
         candidates: Sequence[ScoredCandidate],
         budget: int,
+        cost_by_id: dict[str, int],
     ) -> list[ScoredCandidate]:
         ordered = sorted(candidates, key=lambda sc: (-sc.score.final_score, sc.node.node_id))
         chosen: list[ScoredCandidate] = []
         used = 0
         for sc in ordered:
-            cost = max(1, sc.node.token_count)
+            cost = cost_by_id[sc.node.node_id]
             if used + cost <= budget:
                 chosen.append(sc)
                 used += cost
@@ -425,18 +774,19 @@ class ContextCompiler:
     def _pack_knapsack(
         candidates: Sequence[ScoredCandidate],
         budget: int,
+        cost_by_id: dict[str, int],
     ) -> list[ScoredCandidate]:
         ordered = sorted(candidates, key=lambda sc: (-sc.score.final_score, sc.node.node_id))
-        fitting = [sc for sc in ordered if max(1, sc.node.token_count) <= budget]
+        fitting = [sc for sc in ordered if cost_by_id[sc.node.node_id] <= budget]
         if not fitting:
             return []
-        if sum(max(1, sc.node.token_count) for sc in fitting) <= budget:
+        if sum(cost_by_id[sc.node.node_id] for sc in fitting) <= budget:
             return fitting
 
         n = len(fitting)
         if n * budget <= _KNAPSACK_DP_CELL_LIMIT:
             # Exact deterministic 0/1 knapsack DP with integer micro-score weights.
-            weights = [max(1, sc.node.token_count) for sc in fitting]
+            weights = [cost_by_id[sc.node.node_id] for sc in fitting]
             values = [max(1, int(round(sc.score.final_score * 1_000_000))) for sc in fitting]
 
             dp: list[int] = [0] * (budget + 1)
@@ -465,7 +815,7 @@ class ContextCompiler:
         by_density = sorted(
             fitting,
             key=lambda sc: (
-                -(sc.score.final_score / max(1, sc.node.token_count)),
+                -(sc.score.final_score / max(1, cost_by_id[sc.node.node_id])),
                 -sc.score.final_score,
                 sc.node.node_id,
             ),
@@ -473,12 +823,12 @@ class ContextCompiler:
         pack_a: list[ScoredCandidate] = []
         used_a = 0
         for sc in by_density:
-            cost = max(1, sc.node.token_count)
+            cost = cost_by_id[sc.node.node_id]
             if used_a + cost <= budget:
                 pack_a.append(sc)
                 used_a += cost
 
-        pack_b = ContextCompiler._pack_greedy(fitting, budget)
+        pack_b = ContextCompiler._pack_greedy(fitting, budget, cost_by_id)
         val_a = sum(sc.score.final_score for sc in pack_a)
         val_b = sum(sc.score.final_score for sc in pack_b)
         return pack_a if val_a >= val_b else pack_b
@@ -489,9 +839,12 @@ class ContextCompiler:
         selected_map: dict[str, CompiledItem],
         scored_by_id: dict[str, ScoredCandidate],
         branch: str,
-        max_tokens: int,
-        used_tokens: int,
+        effective_budget: int,
+        used_pack_tokens: int,
         max_causal_depth: int,
+        budget_mode: BudgetMode,
+        nl_overhead: int,
+        line_cost_by_id: dict[str, int],
     ) -> int:
         """Pull direct causal ancestors of selected nodes if budget allows."""
         anchors = sorted(
@@ -520,34 +873,56 @@ class ContextCompiler:
                         and existing.score.bm25_score == 0.0
                         and existing.score.tfidf_score == 0.0
                     ):
-                        selected_map[anc_id] = CompiledItem(
-                            node=existing.node,
-                            token_cost=existing.token_cost,
-                            score=existing.score,
-                            reason="causal_dependency",
-                            causal_anchor_id=anchor.node.node_id,
+                        new_line_cost = (
+                            self._rendered_line_tokens(
+                                existing.node,
+                                reason="causal_dependency",
+                                causal_anchor_id=anchor.node.node_id,
+                            )
+                            if budget_mode == "exact"
+                            else existing.token_cost
                         )
+                        delta = new_line_cost - existing.token_cost
+                        if used_pack_tokens + delta <= effective_budget:
+                            selected_map[anc_id] = CompiledItem(
+                                node=existing.node,
+                                token_cost=new_line_cost,
+                                score=existing.score,
+                                reason="causal_dependency",
+                                causal_anchor_id=anchor.node.node_id,
+                            )
+                            used_pack_tokens += delta
                     continue
 
                 anc_sc = scored_by_id.get(anc_id)
                 if anc_sc is None:
                     continue
-                anc_cost = max(1, anc_sc.node.token_count)
-                if used_tokens + anc_cost <= max_tokens:
+                if budget_mode == "exact":
+                    anc_line_cost = self._rendered_line_tokens(
+                        anc_sc.node,
+                        reason="causal_dependency",
+                        causal_anchor_id=anchor.node.node_id,
+                    )
+                    anc_pack_cost = anc_line_cost + nl_overhead
+                else:
+                    anc_line_cost = line_cost_by_id.get(anc_id, max(1, anc_sc.node.token_count))
+                    anc_pack_cost = anc_line_cost
+
+                if used_pack_tokens + anc_pack_cost <= effective_budget:
                     selected_map[anc_id] = CompiledItem(
                         node=anc_sc.node,
-                        token_cost=anc_cost,
+                        token_cost=anc_line_cost,
                         score=anc_sc.score,
                         reason="causal_dependency",
                         causal_anchor_id=anchor.node.node_id,
                     )
-                    used_tokens += anc_cost
+                    used_pack_tokens += anc_pack_cost
                     protected_ids.add(anc_id)
                     continue
 
                 # Try evicting strictly lower-value, non-pinned, non-protected leaf items
                 # if the anchor itself has strong relevance and swapping preserves total utility.
-                needed = (used_tokens + anc_cost) - max_tokens
+                needed = (used_pack_tokens + anc_pack_cost) - effective_budget
                 evictable = sorted(
                     [
                         item
@@ -563,51 +938,77 @@ class ContextCompiler:
                 to_drop: list[str] = []
                 for victim in evictable:
                     to_drop.append(victim.node.node_id)
-                    reclaimed += victim.token_cost
+                    reclaimed += victim.token_cost + nl_overhead
                     if reclaimed >= needed:
                         break
                 if reclaimed >= needed:
                     for victim_id in to_drop:
-                        used_tokens -= selected_map.pop(victim_id).token_cost
+                        popped = selected_map.pop(victim_id)
+                        used_pack_tokens -= popped.token_cost + nl_overhead
                     selected_map[anc_id] = CompiledItem(
                         node=anc_sc.node,
-                        token_cost=anc_cost,
+                        token_cost=anc_line_cost,
                         score=anc_sc.score,
                         reason="causal_dependency",
                         causal_anchor_id=anchor.node.node_id,
                     )
-                    used_tokens += anc_cost
+                    used_pack_tokens += anc_pack_cost
                     protected_ids.add(anc_id)
 
-        return used_tokens
+        return used_pack_tokens
 
     @staticmethod
+    def _render_node_line(
+        node: MemoryNode,
+        *,
+        reason: str = "ranked",
+        causal_anchor_id: str | None = None,
+    ) -> str:
+        flags: list[str] = [node.layer.value, node.node_id]
+        if node.pinned:
+            flags.append("pinned")
+        if reason == "causal_dependency" and causal_anchor_id:
+            flags.append(f"cause_of:{causal_anchor_id}")
+        header = "|".join(flags)
+        if node.subject:
+            subj_part = (
+                f"({node.subject} {node.predicate} {node.value}) ".strip() + " "
+                if node.predicate or node.value
+                else f"({node.subject}) "
+            )
+        else:
+            subj_part = ""
+        return f"[{header}] {subj_part}{node.content}"
+
+    @classmethod
+    def _render_item_line(cls, item: CompiledItem) -> str:
+        return cls._render_node_line(
+            item.node,
+            reason=item.reason,
+            causal_anchor_id=item.causal_anchor_id,
+        )
+
+    @staticmethod
+    def _render_edge_line(edge: CausalEdge) -> str:
+        return f"[edge] {edge.source_id} --{edge.edge_type.value}--> {edge.target_id}"
+
+    @classmethod
+    def _render_items(cls, items: Sequence[CompiledItem]) -> str:
+        if not items:
+            return ""
+        return "\n".join(cls._render_item_line(item) for item in items)
+
+    @classmethod
     def _render_context(
+        cls,
         items: Sequence[CompiledItem],
         edges: Sequence[CausalEdge],
     ) -> str:
         if not items:
             return ""
-        lines: list[str] = []
-        for item in items:
-            node = item.node
-            flags: list[str] = [node.layer.value, node.node_id]
-            if node.pinned:
-                flags.append("pinned")
-            if item.reason == "causal_dependency" and item.causal_anchor_id:
-                flags.append(f"cause_of:{item.causal_anchor_id}")
-            header = "|".join(flags)
-            if node.subject:
-                subj_part = (
-                    f"({node.subject} {node.predicate} {node.value}) ".strip() + " "
-                    if node.predicate or node.value
-                    else f"({node.subject}) "
-                )
-            else:
-                subj_part = ""
-            lines.append(f"[{header}] {subj_part}{node.content}")
+        lines = [cls._render_item_line(item) for item in items]
         for edge in edges:
-            lines.append(f"[edge] {edge.source_id} --{edge.edge_type.value}--> {edge.target_id}")
+            lines.append(cls._render_edge_line(edge))
         return "\n".join(lines)
 
     @staticmethod
@@ -618,7 +1019,12 @@ class ContextCompiler:
         as_of: float,
         max_tokens: int,
         used_tokens: int,
+        rendered_tokens: int,
+        content_tokens: int,
         packing: str,
+        budget_mode: str,
+        tokenizer_name: str,
+        tokenizer_mode: str,
         included: Sequence[CompiledItem],
         evicted: Sequence[EvictedItem],
         edges: Sequence[CausalEdge],
@@ -631,7 +1037,12 @@ class ContextCompiler:
                 "as_of": round(as_of, 6),
                 "max_tokens": max_tokens,
                 "used_tokens": used_tokens,
+                "rendered_tokens": rendered_tokens,
+                "content_tokens": content_tokens,
                 "packing": packing,
+                "budget_mode": budget_mode,
+                "tokenizer_name": tokenizer_name,
+                "tokenizer_mode": tokenizer_mode,
                 "included": [
                     [
                         item.node.node_id,
