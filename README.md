@@ -68,7 +68,7 @@ Most agent memory layers treat memory as a flat vector bucket or require cloud A
 - **Built-In Zero-Dep MCP Server**: Mount directly into Claude Code, Codex, or Cursor via `episodag serve-mcp` over `stdio` JSON-RPC 2.0 (supporting both newline-delimited JSON and `Content-Length` framing).
 - **Pure Stdlib Core, Optional Adapters**: Zero third-party runtime dependencies in the core package; exact tokenizers (e.g., `tiktoken`), neural embeddings, and future extractors plug in via minimal PEP 544 protocols or optional extras without forcing cloud lock-in.
 
-> **Honest status (`v0.4.2`):** Core local storage, causal DAG, bi-temporal belief revision, branching/merging, deterministic context compilation, CLI, and 7-tool MCP server ship today. Strict *post-render* token recounting, CJK lexical indexing, query-level `explain`, public retrieval-quality benchmarks, first-class project/session scopes, and high-level `checkpoint` / `handoff` / `resume` workflows are tracked openly on the [Roadmap](./docs/roadmap.md) and documented in [Known Limitations](./docs/limitations.md).
+> **Honest status (`v0.5.0`):** Core local storage (Schema v3 with CJK FTS5 indexing), causal DAG, bi-temporal belief revision, branching/merging, **strict post-render token-budget compilation** (`exact` vs. `estimated` modes), query-level & node-level `explain`, reproducible quality & 10k-node benchmarks, CLI, and 7-tool MCP server ship today. First-class 4-level scopes (`global`/`workspace`/`project`/`session`), high-level `checkpoint` / `handoff` / `resume` workflows, and the local web dashboard are tracked openly on the [Roadmap](./docs/roadmap.md) and [Known Limitations](./docs/limitations.md).
 
 ---
 
@@ -138,14 +138,14 @@ Or without a global install:
 }
 ```
 
-#### Currently Exposed MCP Tools (`v0.4.2`)
+#### Currently Exposed MCP Tools (`v0.5.0`)
 
 | Tool | Purpose |
 | --- | --- |
 | `memory_ingest` | Store a `working`, `episodic`, or bi-temporal `semantic` node with causal links & auto-supersession |
 | `memory_link` | Add a typed edge (`caused_by`, `supports`, `contradicts`, `supersedes`, `derived_from`) with cycle enforcement |
-| `memory_compile` | Deterministically compile a token-bounded context bundle + `ProvenanceReceipt` |
-| `memory_explain` | Trace minimal causal chain, supporting/contradicting evidence, and supersession lineage |
+| `memory_compile` | Deterministically compile a token-bounded context bundle (`exact` rendered ceiling or `estimated` mode) + `ProvenanceReceipt` |
+| `memory_explain` | Explain *why* memories were selected/excluded for a natural-language `query`, or trace a `node_id`'s causal lineage |
 | `memory_branch` | Execute `list`, `fork`, `checkout`, `snapshot`, `list_snapshots`, `rollback`, `merge`, or `delete` |
 | `memory_diff` | Diff two branches including semantic contradiction & cycle conflict preview |
 | `memory_stats` | Inspect schema version, branch count, layer distribution, edge counts, and DB size |
@@ -252,9 +252,38 @@ branch=main tokens=27/64 included=2 evicted=1 packing=knapsack compile_ms=1.42
 determinism_hash=d2ce1d3e987a5b67c9c799064c0ab572a8c715b1889d6101aa46ed43384e471b
 evicted_by_reason={'superseded': 1}
   - sem_3b6922e52a44218a (main) [superseded] cost=11 score=0.0000 superseded_by=sem_8597b8cbfb271270
+$ episodag explain "为什么项目选择 SQLite?" --db agent.db --max-tokens 512
+query: 为什么项目选择 SQLite?
+branch: main
+budget: 512
+used_tokens: 172 (rendered=172, content=52, mode=exact, tokenizer=default-estimated/estimated)
+
+selected:
+  - memory: 用户要求所有数据本地保存
+    node_id: sem_58a08cde0d15ab68
+    score: 0.0396
+    tokens: 48
+    reason: user_preference
+  - memory: 项目要求离线运行，选择 SQLite
+    node_id: sem_60890236cb82aa7c
+    score: 0.8984
+    tokens: 40
+    reason: semantic_match
+  - memory: 放弃 PostgreSQL 以降低部署成本
+    node_id: epi_26e93ce330c59c34
+    score: 0.0230
+    tokens: 48
+    reason: causal_dependency
+    causal_anchor: sem_60890236cb82aa7c
+
+excluded:
+  - memory: 早期计划使用 MySQL
+    node_id: sem_b81bcb54a12e8e0f
+    reason: superseded
+    detail: superseded_by=sem_60890236cb82aa7c
 ```
 
-Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain`, `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
+Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain` (supports both natural-language queries and `node_id`), `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
 
 ---
 
@@ -276,42 +305,60 @@ Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain`, `branch`
 
 ## Roadmap Snapshot
 
-| Version | Focus |
-| --- | --- |
-| **`v0.5.0`** | Strict post-render token budget enforcement, CJK lexical indexing, query-level `explain`, and reproducible memory quality benchmarks (`Recall@K`, temporal & contradiction accuracy) |
-| **`v0.6.0`** | First-class cross-agent handoff (`checkpoint`, `handoff`, `resume`) and streamlined MCP tools (`remember`, `recall`, `forget`, `history`) |
-| **`v0.7.0`** | 4-level scope isolation (`global`, `workspace`, `project`, `session`), source-trust provenance (`explicit` vs. `inferred` vs. `external`), and optional auto-extraction |
-| **`v0.8.0`** | Local web UI (`episodag dashboard`) with interactive Knowledge Graph, Timeline, Branch diff, Playground, and Conflict resolver |
-| **`v0.9.0`** | Export/import, migration, snapshot backup, and portable local-first sync |
-| **`v1.0.0`** | Stable Python/CLI/MCP APIs, adapter plugin ecosystem, and GA release |
+| Version | Status | Focus |
+| --- | --- | --- |
+| **`v0.5.0`** | **Shipped** | Strict post-render token budget enforcement (`exact` / `estimated`), CJK FTS5 + TF-IDF indexing (Schema v3), query-level `explain`, and reproducible memory quality benchmarks |
+| **`v0.6.0`** | Next | First-class cross-agent handoff (`checkpoint`, `handoff`, `resume`) and streamlined MCP tools (`remember`, `recall`, `forget`, `history`) |
+| **`v0.7.0`** | Planned | 4-level scope isolation (`global`, `workspace`, `project`, `session`), source-trust provenance (`explicit` vs. `inferred` vs. `external`), and optional auto-extraction |
+| **`v0.8.0`** | Planned | Local web UI (`episodag dashboard`) with interactive Knowledge Graph, Timeline, Branch diff, Playground, and Conflict resolver |
+| **`v0.9.0`** | Planned | Export/import, migration, snapshot backup, and portable local-first sync |
+| **`v1.0.0`** | Planned | Stable Python/CLI/MCP APIs, adapter plugin ecosystem, and GA release |
 
 Full details and explicit non-goals live in [docs/roadmap.md](./docs/roadmap.md).
 
 ---
 
-## Benchmarks (10,000 Nodes + 5,000 Causal Edges)
+## Benchmarks (`v0.5.0` Verified Results)
 
-Reproducible on-disk SQLite WAL + FTS5 systems benchmark (`PYTHONPATH=src python3 benchmarks/bench_compile.py`, Python 3.13.5, SQLite 3.46.1, seed `42`, `max_tokens=512`, 100 timed queries):
+### 1. Memory Quality Evaluation (`benchmarks/eval_memory.py`)
+
+Reproducible bilingual coding-agent continuity benchmark (`204` nodes including `180` distractors, `20` queries covering causal rationale, bi-temporal `as_of`, belief supersession, Chinese/CJK queries, tight budgets, and Codex handoff — all baselines bounded under the **exact same rendered token ceiling**):
+
+```bash
+PYTHONPATH=src python3 benchmarks/eval_memory.py
+```
+
+| Method | Recall@K | Prec@K | Temporal Acc | Contradiction Acc | Causal Recall | CJK Recall | Gold / 1k Tokens | Determinism | Rendered Budget | P95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `concat_recent` | 5.8% | 3.8% | 0.0% | 0.0% | 0.0% | 0.0% | 0.67 | 20/20 | 20/20 | 44.41 |
+| `sqlite_fts5` | 87.5% | 29.8% | 0.0% | 0.0% | 66.7% | 83.3% | 5.80 | 20/20 | 20/20 | **2.65** |
+| `flat_vector` | 87.5% | 24.4% | 0.0% | 0.0% | 66.7% | 83.3% | 5.31 | 20/20 | 20/20 | 59.29 |
+| `episodag_greedy` | **97.5%** | **33.8%** | **100.0%** | **90.0%** | **83.3%** | **100.0%** | **6.65** | 20/20 | 20/20 | 17.77 |
+| `episodag_knapsack` | **97.5%** | 33.3% | **100.0%** | **90.0%** | **83.3%** | **100.0%** | 6.59 | 20/20 | 20/20 | 22.00 |
+
+### 2. Systems Scale Benchmark (10,000 Nodes + 5,000 Causal Edges)
+
+Reproducible on-disk SQLite WAL + FTS5 benchmark (`PYTHONPATH=src python3 benchmarks/bench_compile.py`, Python 3.13.5, SQLite 3.46.1, seed `42`, `max_tokens=512`, `budget_mode="exact"`, 100 timed queries):
 
 | Metric | Measured Result |
 | --- | --- |
-| Batch ingest (10,000 nodes + FTS5 triggers) | **557.93 ms** (`17,923.5 nodes/sec`) |
-| Causal DAG edge batch load (5,000 edges) | **51.87 ms** |
-| Full branch `fork()` (10,000 nodes + 5,000 edges) | **199.76 ms** |
-| On-disk SQLite database size (10k nodes + 10k fork) | **17.99 MB** |
-| `compile()` latency — `knapsack` (p50 / p95 / p99) | **28.54 ms** / **34.91 ms** / **42.73 ms** |
-| `compile()` latency — `greedy` (p50 / p95 / p99) | **26.02 ms** / **31.92 ms** / **37.56 ms** |
-| Determinism verification (`determinism_hash` repeat match) | **100 / 100 identical** |
-| Content-token ceiling invariant (`used_tokens <= 512`) | **100 / 100 passed** |
+| Batch ingest (10,000 nodes + FTS5 triggers) | **827.23 ms** (`12,088.5 nodes/sec`) |
+| Causal DAG edge batch load (5,000 edges) | **70.33 ms** |
+| Full branch `fork()` (10,000 nodes + 5,000 edges) | **200.21 ms** |
+| On-disk SQLite database size (10k nodes + 10k fork) | **18.03 MB** |
+| `compile()` latency — `knapsack` (p50 / p95 / p99) | **35.91 ms** / **45.68 ms** / **53.51 ms** |
+| `compile()` latency — `greedy` (p50 / p95 / p99) | **35.65 ms** / **44.52 ms** / **46.97 ms** |
+| Determinism verification (`determinism_hash` + `bundle.text`) | **100 / 100 identical** |
+| Strict post-render ceiling (`tokenizer.count_tokens(bundle.text) <= 512`) | **100 / 100 passed** |
 
-Retrieval-quality benchmarks (`Recall@K`, `Precision@K`, `Temporal Accuracy`, `Contradiction Accuracy`, baseline comparisons) are specified in [docs/benchmarks/README.md](./docs/benchmarks/README.md) and scheduled for `v0.5.0`.
+Full methodology, dataset details, and `LongMemEval` / `LoCoMo` runner instructions live in [docs/benchmarks/README.md](./docs/benchmarks/README.md).
 
 ---
 
 ## Examples & Tests
 
 ```bash
-# Run all 20 unit, invariant, branching, CLI, and live subprocess MCP tests
+# Run all 28 unit, invariant, rendered-budget, CJK, branching, CLI, and live MCP tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 # Run all 4 end-to-end Python examples
@@ -325,22 +372,22 @@ python3 examples/04_custom_embedder_hook.py
 
 ## Pluggable `Tokenizer` & `Embedder` Protocols
 
-`episodag` keeps its core 100% pure Python stdlib (`DefaultTokenizer` + hybrid BM25/TF-IDF), while exposing minimal PEP 544 protocols so you can plug in exact model tokenizers (such as `tiktoken`) or local/remote embedding models as optional adapters:
+`episodag` keeps its core 100% pure Python stdlib (`DefaultTokenizer` in `estimated` mode + hybrid BM25/TF-IDF), while shipping ergonomic exact tokenizer adapters (`CallableTokenizer` and optional `TiktokenTokenizer` via `pip install 'episodag[tiktoken]'`) and an `Embedder` protocol:
 
 ```python
 from collections.abc import Sequence
-from episodag import Episodag
+from episodag import CallableTokenizer, Episodag, TiktokenTokenizer
 
 class CustomEmbedder:
     model_name = "my-embedder-v1"
     def embed(self, text: str) -> Sequence[float]:
         ...  # Vectors are cached automatically in SQLite node_embeddings
 
-class CustomTokenizer:
-    def count_tokens(self, text: str) -> int:
-        ...  # e.g., wrap tiktoken or your target model's tokenizer
+# Optional exact BPE counting (requires `pip install 'episodag[tiktoken]'`):
+# tok = TiktokenTokenizer("cl100k_base")
+tok = CallableTokenizer(lambda s: len(s.split()), name="word-exact", mode="exact")
 
-mem = Episodag("memory.db", tokenizer=CustomTokenizer(), embedder=CustomEmbedder())
+mem = Episodag("memory.db", tokenizer=tok, embedder=CustomEmbedder())
 ```
 
 ---

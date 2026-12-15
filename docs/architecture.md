@@ -2,7 +2,7 @@
 
 > **Positioning:** *Switch models. Keep your memory.* — **Git for AI Memory.**
 >
-> This document describes the internal architecture of `episodag` as implemented in `v0.4.2`, along with clearly labeled schema and pipeline extensions planned for `v0.5.0`–`v0.7.0`.
+> This document describes the internal architecture of `episodag` as implemented in `v0.5.0`, along with clearly labeled schema and pipeline extensions planned for `v0.6.0`–`v0.7.0`.
 
 ---
 
@@ -63,8 +63,9 @@ flowchart TB
 
 | Module | Responsibility |
 | --- | --- |
-| `src/episodag/models.py` | Immutable dataclasses (`MemoryNode`, `CausalEdge`, `ScoreBreakdown`, `ContextBundle`, `ProvenanceReceipt`, `Explanation`, `BranchDiff`, `MergeResult`, `GCReport`), deterministic SHA-256 ID/content hashing, `DefaultTokenizer`, and PEP 544 `Tokenizer` / `Embedder` protocols. |
-| `src/episodag/storage.py` | SQLite connection lifecycle, WAL/PRAGMA setup, versioned migrations (`SCHEMA_VERSION = 2`), nested savepoint transactions, external-content FTS5 indexing & triggers, bi-temporal queries, and embedding cache CRUD. |
+| `src/episodag/tokenizers.py` | Zero-dependency calibrated `DefaultTokenizer` (`estimated` mode), `CallableTokenizer`, optional lazy-imported `TiktokenTokenizer` (`exact` mode), and `Tokenizer` PEP 544 protocol. |
+| `src/episodag/models.py` | Immutable dataclasses (`MemoryNode`, `CausalEdge`, `ScoreBreakdown`, `ContextBundle`, `ProvenanceReceipt`, `Explanation`, `QueryExplanation`, `BranchDiff`, `MergeResult`, `GCReport`), deterministic SHA-256 ID/content hashing, and `Embedder` protocol. |
+| `src/episodag/storage.py` | SQLite connection lifecycle, WAL/PRAGMA setup, versioned migrations (`SCHEMA_VERSION = 3` with multilingual CJK `search_terms` FTS5 indexing), nested savepoint transactions, external-content FTS5 triggers, bi-temporal queries, and embedding cache CRUD. |
 | `src/episodag/graph.py` | Cycle enforcement on causal lineage edges (`caused_by`, `derived_from`, `supersedes`), deterministic BFS traversal (`ancestors`, `descendants`, `batch_ancestor_distances`, `causal_distances`), `explain(node_id)`, deterministic `beliefs_contradict()`, and history-preserving `supersede_belief()` / `reconcile_belief()`. |
 | `src/episodag/scoring.py` | Zero-dependency `TfidfCosineScorer` and multiplicative `HybridScorer` blending SQLite FTS5 BM25, TF-IDF cosine, optional cached vector similarity, causal hop proximity, layer-aware temporal decay, confidence, and pin priority. |
 | `src/episodag/compiler.py` | Deterministic `ContextCompiler` orchestrating candidate collection, cross-branch and bi-temporal eviction auditing, pinned allocation, 0/1 knapsack DP / greedy packing, causal prerequisite pulling, text rendering, and SHA-256 `ProvenanceReceipt` generation. |
@@ -103,7 +104,7 @@ Queries at an arbitrary historical point (`as_of`, optional `recorded_as_of`) re
 
 ---
 
-## 4. SQLite Storage & Schema (`v2`)
+## 4. SQLite Storage & Schema (`v3`)
 
 `Storage` configures every SQLite connection with:
 
@@ -122,13 +123,13 @@ Nested transactions use explicit `BEGIN` / `SAVEPOINT sp_N` / `RELEASE` / `ROLLB
 - **`branches(name PK, parent_branch, forked_at, description)`**: Branch registry seeded with `main`.
 - **`nodes(...)`**: Composite uniqueness on `(branch, node_id)` with `ON DELETE CASCADE` from `branches`, plus composite indexes for temporal range (`(branch, valid_from, valid_to)`), layer/validity (`(branch, layer, valid_to, valid_from)`), belief reconciliation (`(branch, subject, predicate, valid_to)`), pinned scan (`(branch, pinned, valid_to)`), and recent-layer fallback (`(branch, layer, recorded_at DESC)`).
 - **`edges(...)`**: Composite uniqueness on `(branch, edge_id)` and `(branch, source_id, target_id, edge_type)`, with foreign keys to `nodes(branch, node_id) ON DELETE CASCADE` and outgoing/incoming indexes.
-- **`nodes_fts`**: External-content FTS5 virtual table (`content='nodes', content_rowid='id', tokenize='porter unicode61'`) synchronized automatically by `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE` triggers.
+- **`nodes_fts`**: External-content FTS5 virtual table over `(content, subject, predicate, value, tags_text, search_terms)` (`content='nodes', content_rowid='id', tokenize='porter unicode61'`) synchronized automatically by `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE` triggers. For rows containing CJK characters, `search_terms` stores space-separated character bigrams/unigrams (empty string for ASCII-only rows).
 - **`snapshots` / `snapshot_nodes` / `snapshot_edges`**: Immutable branch checkpoints for atomic `rollback()` and automatic pre-merge safety snapshots.
 - **`node_embeddings(branch, node_id, model, vector_json)`**: Per-model embedding cache keyed by `(branch, node_id, model)` so optional `Embedder` plugins compute each vector once.
 - **`kv_state(key PK, value)`**: Stores runtime pointers such as `current_branch`.
 - **Views**: `v_active_nodes`, `v_semantic_beliefs`, `v_branch_summary`.
 
-> **Planned Schema `v3` (`v0.6.0`–`v0.7.0`):** Backward-compatible additive migration introducing first-class `scope` (`global`, `workspace`, `project`, `session`), `scope_id`, `source` (`explicit_user_statement`, `agent_inferred`, `external_document`), `last_verified`, and checkpoint/handoff metadata tables without breaking existing `v2` databases.
+> **Planned Schema `v4` (`v0.6.0`–`v0.7.0`):** Backward-compatible additive migration introducing first-class `scope` (`global`, `workspace`, `project`, `session`), `scope_id`, `source` (`explicit_user_statement`, `agent_inferred`, `external_document`), `last_verified`, and checkpoint/handoff metadata tables without breaking existing `v3` databases.
 
 ---
 
@@ -151,14 +152,14 @@ Edges fall into two structural categories:
 
 `HybridScorer.score_candidates()` computes an inspectable `ScoreBreakdown` for every eligible active candidate sorted deterministically by `node_id` before scoring (ensuring IDF and floating-point sums are order-independent):
 
-1. **Normalized BM25**: Maps SQLite FTS5's negative BM25 rank $r \le 0$ to $[0, 1)$ via:
-   $$\text{bm25} = \frac{\max(0, -r) + 0.15}{1.15 + \max(0, -r)}$$
-2. **TF-IDF Cosine**: Zero-dependency log-TF smoothed-IDF cosine over `content + subject + predicate + value + tags` across the candidate set using `math.fsum`.
+1. **Normalized BM25**: Maps SQLite FTS5's negative BM25 rank $r \le 0$ ($p = \max(0, -r)$) into $[0, 1]$ by blending smooth saturation with query-relative scaling against $p_{\max}$:
+   $$\text{bm25} = 0.5 \cdot \frac{p}{2.0 + p} + 0.5 \cdot \frac{p}{p_{\max}}$$
+2. **TF-IDF Cosine**: Zero-dependency log-TF smoothed-IDF cosine over `content + subject + predicate + value + tags` (supporting both Latin words and CJK bigrams) across the candidate set using `math.fsum`.
 3. **Optional Vector Cosine**: If an `Embedder` is configured, computes query embedding and looks up (or lazily caches) node embeddings in `node_embeddings`.
-4. **Blended Text Relevance**: Weighted average of active lexical/vector channels scaled into $[\text{base\_relevance}, 1.0]$ (default `base_relevance = 0.05`, weights `0.55 / 0.45` without embedder or `0.55 / 0.45 / 0.35` with embedder). Empty queries default to `1.0`.
+4. **Blended Text Relevance**: Weighted average of active lexical/vector channels scaled into $[\text{base\_relevance}, 1.0]$ (default `base_relevance = 0.02`, weights `0.55 / 0.45` without embedder or `0.55 / 0.45 / 0.35` with embedder). Empty queries default to `1.0`.
 5. **Causal Proximity**: Shortest undirected hop distance $h \in \{0, 1, \dots, \text{max\_causal\_hops}\}$ from the top lexical/vector (or pinned) seeds:
    $$\text{causal\_proximity} = 1 + \frac{\text{causal\_boost}}{1 + h} \quad (\text{default } \text{causal\_boost}=0.45)$$
-6. **Layer-Aware Temporal Decay**: Exponential decay from `valid_from` to `as_of` with layer-specific half-lives (`1d` working, `14d` episodic, `90d` semantic), floored at `min_temporal_decay = 0.05`.
+6. **Layer-Aware Temporal Decay**: Exponential decay from `valid_from` to `as_of` with layer-specific half-lives and query-time floors (`1d` / floor `0.05` for `working`; `30d` / floor `0.45` for `episodic`; `180d` / floor `0.70` for `semantic`) so durable decisions and historical failure episodes are never drowned out by unrelated recent scratchpad notes.
 7. **Confidence & Pin Factors**: $\text{confidence\_factor} = 0.25 + 0.75 \cdot c$, $\text{pin\_boost} = 2.0$ if pinned else $1.0$.
 8. **Final Multiplicative Score**:
    $$\text{final\_score} = \text{round}(\text{text\_rel} \times \text{causal\_prox} \times \text{decay} \times \text{conf\_factor} \times \text{pin\_boost}, 12)$$
@@ -186,7 +187,7 @@ Edges fall into two structural categories:
    - Emits deterministic text lines (`[layer|node_id|...] (subject predicate value) content` followed by `[edge] src --type--> dst` for induced edges between included nodes).
    - Computes `determinism_hash = SHA-256(canonical_json(query, branch, as_of, budget, included, evicted, edges, text))`.
 
-> **Known `v0.4.2` Gap & `v0.5.0` Upgrade:** In `v0.4.2`, token costs are summed from stored per-node `content` counts *before* `_render_context()` adds metadata headers and `[edge]` lines. In `v0.5.0`, `ContextCompiler` will accept the active `Tokenizer`, reserve/count rendered framing overhead, run a final verification pass on `bundle.text`, and deterministically re-trim if rendered tokens exceed `max_tokens`. See [ADR 003](./design-decisions/003-token-budget-strategy.md).
+> **Shipped in `v0.5.0`:** In default `budget_mode="exact"`, `ContextCompiler` counts rendered item framing + newline overhead during packing, runs a final post-render recount on `bundle.text` with deterministic re-trimming if needed, omits overflowing `[edge]` lines before exceeding `max_tokens`, and reports `rendered_tokens`, `content_tokens`, `budget_mode`, `tokenizer_name`, and `tokenizer_mode` in `ProvenanceReceipt`. See [ADR 003](./design-decisions/003-token-budget-strategy.md).
 
 ---
 

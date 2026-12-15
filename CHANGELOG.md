@@ -5,6 +5,28 @@ All notable changes to `episodag` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- **Strict post-render token-budget compilation & tokenizer modes** (`episodag.tokenizers`, `episodag.compiler`, `episodag.models`):
+  - `ContextCompiler.compile()` now counts rendered item framing (`[layer|node_id|...]`, `(subject predicate value)`, newlines) and `[edge]` lines using the active `Tokenizer`, verifies final `bundle.text` via a second-pass recount, omits overflowing edge lines first, and deterministically trims lowest-value items if needed so `tokenizer.count_tokens(bundle.text) <= max_tokens` always holds in default `budget_mode="exact"`.
+  - Added explicit `budget_mode="exact" | "estimated"` and `tokenizer_mode="exact" | "estimated"` telemetry (`rendered_tokens`, `content_tokens`, `tokenizer_name`, `omitted_edges`, `trimmed_items`) to `ContextBundle`, `ProvenanceReceipt`, CLI `--budget-mode`, and MCP `memory_compile`.
+  - Added calibrated zero-dependency `DefaultTokenizer` (CJK, code, JSON, newlines, and multi-codepoint Emoji), ergonomic `CallableTokenizer`, and optional `TiktokenTokenizer` adapter (`pip install 'episodag[tiktoken]'`) while keeping the core package 100% pure Python stdlib.
+- **Multilingual CJK FTS5 + TF-IDF retrieval (Schema v3 migration)** (`episodag.storage`, `episodag.scoring`, `episodag.branching`):
+  - Added automatic `v2 -> v3` SQLite schema migration introducing `search_terms` (zero overhead for ASCII-only rows) and rebuilding `nodes_fts` so Chinese, Japanese, and Korean queries match natively in both SQLite FTS5 BM25 and TF-IDF cosine.
+- **Query-level retrieval `explain`** (`episodag.compiler`, `episodag.memory`, `episodag.cli`, `episodag.mcp_server`):
+  - Added `Episodag.explain_query()`, CLI `episodag explain "<query>"` (auto-detecting node ID vs. natural-language query, plus `--query` / `--node`), and `query` support in MCP `memory_explain`, outputting selected memories with reasons (`user_preference`, `pinned_invariant`, `semantic_match`, `causal_dependency`, `lexical_match`, etc.) and excluded memories (including directly superseded lineage) with human-readable content.
+- **Reproducible memory quality evaluation suite** (`benchmarks/eval_memory.py`, `benchmarks/datasets/coding_continuity.json`):
+  - Evaluates `Recall@K`, `Precision@K`, `Temporal Accuracy`, `Contradiction Accuracy`, `Causal Recall`, `CJK Recall`, `Token Efficiency (Gold/1k tokens)`, `Determinism`, `Budget Compliance`, `P95 Latency`, and `Memory Footprint` against local baselines (`concat_recent`, `sqlite_fts5`, `flat_vector`), with built-in loaders for `LongMemEval` and `LoCoMo`.
+
+### Fixed
+
+- **Long-horizon retrieval scoring calibration** (`episodag.scoring`):
+  - Replaced over-aggressive temporal decay floor (`0.05` across all layers) and fast-saturating BM25 normalization with query-relative + smooth BM25 scaling and layer-appropriate decay floors (`0.70` semantic, `0.45` episodic, `0.05` working), lifting coding-continuity `Recall@K` from `56.7%` to `97.5%` and `Contradiction Accuracy` from `20.0%` to `90.0%` under identical strict token budgets.
+- **Superseded predecessor auditing** (`episodag.compiler`):
+  - Audited beliefs directly superseded by active candidates via `SUPERSEDES` edges so `ProvenanceReceipt` and `explain_query()` surface superseded lineage even when the obsolete wording was absent from the user query.
+
 ## [0.4.2] - 2026-12-15
 
 ### Performance

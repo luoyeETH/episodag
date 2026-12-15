@@ -17,14 +17,14 @@ Every release from `v0.5.0` through `v1.0.0` adheres to three non-negotiable con
 
 ## Release Overview
 
-| Version | Core Goal | Target Horizon |
-| --- | --- | --- |
-| **`v0.5.0`** | Core reliability, strict rendered token budgets, CJK support & retrieval evaluation suite | 1–2 weeks |
-| **`v0.6.0`** | Cross-agent shared memory & structured `checkpoint` / `handoff` / `resume` | 2–3 weeks |
-| **`v0.7.0`** | Memory lifecycle, 4-level scopes (`global`/`workspace`/`project`/`session`) & trust provenance | 2–3 weeks |
-| **`v0.8.0`** | Local visual management UI (`episodag dashboard`) | 2–3 weeks |
-| **`v0.9.0`** | Data migration, export/import, backup & portable sync | 3–4 weeks |
-| **`v1.0.0`** | Stable Python/CLI/MCP APIs, adapter plugin ecosystem & GA release | Feedback-driven |
+| Version | Status | Core Goal | Target Horizon |
+| --- | --- | --- | --- |
+| **`v0.5.0`** | **Shipped** | Core reliability, strict rendered token budgets, CJK support, query `explain` & retrieval evaluation suite | Completed |
+| **`v0.6.0`** | **Next** | Cross-agent shared memory & structured `checkpoint` / `handoff` / `resume` | 2–3 weeks |
+| **`v0.7.0`** | Planned | Memory lifecycle, 4-level scopes (`global`/`workspace`/`project`/`session`) & trust provenance | 2–3 weeks |
+| **`v0.8.0`** | Planned | Local visual management UI (`episodag dashboard`) | 2–3 weeks |
+| **`v0.9.0`** | Planned | Data migration, export/import, backup & portable sync | 3–4 weeks |
+| **`v1.0.0`** | Planned | Stable Python/CLI/MCP APIs, adapter plugin ecosystem & GA release | Feedback-driven |
 
 ---
 
@@ -158,11 +158,11 @@ Give developers a 10-second visual window into what their agents remember via a 
 
 ---
 
-## Next Immediate Sprint (Top 5 Priorities)
+## Immediate Execution Checklist
 
-- [ ] Enforce strict post-render token budgets in `ContextCompiler` (plus CJK/code/JSON/Emoji calibration & tests).
-- [ ] Build the reproducible memory quality evaluation benchmark (`Recall@K`, temporal/contradiction accuracy, baselines).
-- [ ] Add first-class `global`, `workspace`, `project`, and `session` scope isolation (Schema `v3`).
+- [x] Enforce strict post-render token budgets in `ContextCompiler` (plus CJK/code/JSON/Emoji calibration & tests) — *shipped in `v0.5.0`*.
+- [x] Build the reproducible memory quality evaluation benchmark (`Recall@K`, temporal/contradiction accuracy, baselines) — *shipped in `v0.5.0`*.
+- [ ] Add first-class `global`, `workspace`, `project`, and `session` scope isolation (Schema `v4`).
 - [ ] Implement `checkpoint`, `handoff`, and `resume` across CLI, SDK, and MCP Server.
 - [ ] Publish an end-to-end Claude Code → Codex handoff demo showing live session continuity.
 

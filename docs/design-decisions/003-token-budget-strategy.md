@@ -1,8 +1,8 @@
 # ADR 003: Deterministic Token-Budget Context Compilation & Rendered-Budget Enforcement
 
-- **Status:** Accepted (`v0.2.0` core) — **Amendment Planned for `v0.5.0`**
+- **Status:** Accepted (`v0.2.0` core; **Amended & Implemented in `v0.5.0`**)
 - **Date:** 2026-11-15 (audited & amended 2026-12-15)
-- **Applies to:** `src/episodag/compiler.py`, `src/episodag/models.py`, `src/episodag/memory.py`
+- **Applies to:** `src/episodag/compiler.py`, `src/episodag/tokenizers.py`, `src/episodag/models.py`, `src/episodag/memory.py`
 
 ---
 
@@ -39,17 +39,17 @@ Code review of `v0.4.2` exposed a real discrepancy between the stated invariant 
 - Consequently, while `sum(node.token_count) <= max_tokens` always holds in `v0.4.2`, `tokenizer.count_tokens(bundle.text)` can exceed `max_tokens`—especially under tight budgets (e.g., `64`–`256` tokens) or dense edge subgraphs.
 - In addition, `DefaultTokenizer` treats every non-ASCII character as 1 token, underestimating BPE token counts for Chinese/Japanese/Korean text, Emoji/ZWJ sequences, and dense punctuation/JSON payloads.
 
-## Planned Amendment (`v0.5.0`: Strict Rendered-Text Budget)
+## Amendment Implemented in `v0.5.0`: Strict Rendered-Text Budget
 
-To make deterministic budget control airtight without sacrificing the zero-dependency stdlib core:
+All five safeguards shipped in `v0.5.0` while preserving the 100% pure Python stdlib core:
 
-1. **Inject `Tokenizer` into `ContextCompiler`**: Measure per-item **rendered line cost** (header + `(subject predicate value)` + content + newline) during packing rather than raw `content` cost alone.
-2. **Budget-aware edge rendering**: Account for `[edge]` lines explicitly—omit lowest-priority edge lines first (or compact headers) when edges would push rendered text over `max_tokens`.
-3. **Second-pass final verification & deterministic re-trim**: After `_render_context()`, run `actual_tokens = tokenizer.count_tokens(rendered_text)`. If BPE cross-boundary effects or edge lines push `actual_tokens > max_tokens`, deterministically evict lowest-value non-pinned items (recording `budget_exceeded` in the receipt) and re-render until `actual_tokens <= max_tokens` is strictly satisfied.
-4. **Explicit accounting modes**: Distinguish **estimated mode** (built-in pure-stdlib `DefaultTokenizer`, recalibrated for CJK/code/JSON/Emoji) from **exact mode** (pluggable model tokenizer such as an optional `tiktoken` adapter via `pip install episodag[tiktoken]` or custom `Tokenizer`).
-5. **Adversarial boundary test suite**: Enforce `tokenizer.count_tokens(bundle.text) <= max_tokens` across English prose, Chinese/CJK, Python/TypeScript code snippets, minified JSON, and multi-codepoint Emoji at tiny (`max_tokens=0, 1, 16, 32`) and large budgets.
+1. **`Tokenizer` injected into `ContextCompiler`**: Packing computes exact rendered line costs (`_render_node_line(...)`) plus pairwise newline overhead `nl_overhead = max(0, count("a\nb") - count("a") - count("b"))` using an effective knapsack budget of `max_tokens + nl_overhead`.
+2. **Second-pass post-render verification & deterministic re-trim**: After rendering selected items, `ContextCompiler` recounts `bundle.text` with the active tokenizer. If non-additive BPE merges or header growth still push rendered tokens above `max_tokens`, lowest-priority items are deterministically trimmed (`receipt.trimmed_items`) and logged as `EvictionReason.BUDGET_EXCEEDED` until `rendered_tokens <= max_tokens`.
+3. **Budget-aware edge packing**: Induced `[edge]` lines are sorted by causal priority (`caused_by`, `derived_from`, `supersedes`, `supports`, `contradicts`) and appended only while `count_tokens(current_text + "\n" + edge_line) <= max_tokens`, recording skipped edges in `receipt.omitted_edges`.
+4. **Explicit `budget_mode` & `tokenizer_mode`**: `compile(..., budget_mode="exact" | "estimated")` distinguishes strict post-render enforcement (default `"exact"`) from fast content-only estimation (`"estimated"`), while `ProvenanceReceipt` records `rendered_tokens`, `content_tokens`, `tokenizer_name`, and `tokenizer_mode` (`DefaultTokenizer` = `"estimated"`; `TiktokenTokenizer` / `CallableTokenizer` = `"exact"`).
+5. **Adversarial boundary verification (`tests/test_token_budget_and_explain.py`)**: Verified across English, Chinese/CJK, Python/TS code, minified JSON, multi-codepoint ZWJ Emoji, and non-additive adversarial tokenizers at budgets `0`–`512`.
 
 ## Consequences
 
-- **Before `v0.5.0`**: Users relying on strict prompt ceilings should treat `v0.4.2` `max_tokens` as a *content-token* budget and leave ~25–35% headroom for rendered metadata headers and edge lines.
-- **After `v0.5.0`**: `bundle.used_tokens` will reflect the exact token count of `bundle.text` under the active tokenizer, making the hard ceiling invariant empirically verifiable end-to-end.
+- `bundle.used_tokens == bundle.rendered_tokens == tokenizer.count_tokens(bundle.text) <= max_tokens` is now an empirically verified hard invariant in default `budget_mode="exact"`.
+- Callers needing exact model-specific BPE counting can opt into `TiktokenTokenizer` (`pip install 'episodag[tiktoken]'`) or pass any custom `Tokenizer` without adding mandatory core dependencies.
