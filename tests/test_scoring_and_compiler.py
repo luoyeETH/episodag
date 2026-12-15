@@ -111,7 +111,10 @@ class TestScoringAndCompiler(unittest.TestCase):
                     recorded_at=100.0 + i,
                 )
 
-            for budget in (0, 1, 5, 10, 17, 19, 20, 35, 60, 150, 500):
+            big_pin_rendered_cost = mem.tokenizer.count_tokens(
+                f"[semantic|{big_pin.node_id}|pinned] {big_pin.content}"
+            )
+            for budget in (0, 1, 5, 10, 17, 19, 20, 21, 35, 60, 150, 500):
                 for mode in ("knapsack", "greedy"):
                     bundle = mem.compile(
                         "database cache event",
@@ -119,11 +122,11 @@ class TestScoringAndCompiler(unittest.TestCase):
                         as_of=200.0,
                         packing=mode,  # type: ignore[arg-type]
                     )
+                    actual_rendered = mem.tokenizer.count_tokens(bundle.text) if bundle.text else 0
                     self.assertLessEqual(bundle.used_tokens, budget)
-                    self.assertEqual(
-                        sum(item.token_cost for item in bundle.items),
-                        bundle.used_tokens,
-                    )
+                    self.assertLessEqual(actual_rendered, budget)
+                    self.assertEqual(bundle.used_tokens, actual_rendered)
+                    self.assertEqual(bundle.rendered_tokens, actual_rendered)
                     self.assertEqual(
                         len(bundle.receipt.included) + len(bundle.receipt.evicted),
                         bundle.receipt.total_candidates,
@@ -134,7 +137,7 @@ class TestScoringAndCompiler(unittest.TestCase):
                     }
                     self.assertTrue(inc_ids.isdisjoint(ev_main_ids))
 
-                    if budget < big_pin.token_count:
+                    if budget < big_pin_rendered_cost:
                         self.assertNotIn(big_pin.node_id, inc_ids)
                         ev_map = {e.node_id: e for e in bundle.receipt.evicted}
                         self.assertEqual(ev_map[big_pin.node_id].reason, EvictionReason.BUDGET_EXCEEDED)
@@ -150,34 +153,38 @@ class TestScoringAndCompiler(unittest.TestCase):
                 valid_from=1000.0,
                 recorded_at=1000.0,
             )
-            # Items B and C: 35 tokens each, slightly lower confidence=0.82 -> together 70 tokens > single A!
+            # Items B and C: 35 tokens each, lower confidence=0.62 -> individually < A, together > A.
             n_b = mem.add_episode(
                 "alpha signal " + " ".join(f"padB{i}" for i in range(33)),
-                confidence=0.82,
+                confidence=0.62,
                 valid_from=1000.0,
                 recorded_at=1000.0,
             )
             n_c = mem.add_episode(
                 "alpha signal " + " ".join(f"padC{i}" for i in range(33)),
-                confidence=0.82,
+                confidence=0.62,
                 valid_from=1000.0,
                 recorded_at=1000.0,
             )
 
+            # Under _WordCountTokenizer, each rendered line adds 1 header word ([episodic|epi_...]):
+            # n_a rendered = 61 tokens; n_b rendered = 36 tokens; n_c rendered = 36 tokens (sum=72).
             greedy_b = mem.compile(
                 "alpha signal",
-                max_tokens=70,
+                max_tokens=72,
                 as_of=1000.0,
                 packing="greedy",
                 include_causal_deps=False,
             )
             knap_b = mem.compile(
                 "alpha signal",
-                max_tokens=70,
+                max_tokens=72,
                 as_of=1000.0,
                 packing="knapsack",
                 include_causal_deps=False,
             )
+            self.assertLessEqual(mem.tokenizer.count_tokens(greedy_b.text), 72)
+            self.assertLessEqual(mem.tokenizer.count_tokens(knap_b.text), 72)
             self.assertEqual([i.node.node_id for i in greedy_b.items], [n_a.node_id])
             self.assertEqual({i.node.node_id for i in knap_b.items}, {n_b.node_id, n_c.node_id})
             greedy_val = sum(i.score.final_score for i in greedy_b.items)
@@ -242,7 +249,7 @@ class TestScoringAndCompiler(unittest.TestCase):
                 max_tokens=20,
                 branch="main",
                 as_of=150.0,
-                min_score=0.2,
+                min_score=0.05,
                 include_causal_deps=True,
             )
 

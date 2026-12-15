@@ -45,5 +45,7 @@ jobs:
           python examples/03_mcp_stdio_client.py
           python examples/04_custom_embedder_hook.py
 
-      - name: Run benchmark smoke test
-        run: python benchmarks/bench_compile.py --nodes 2000 --edges 1000 --queries 20 --max-tokens 512
+      - name: Run benchmark & memory quality evaluation smoke tests
+        run: |
+          python benchmarks/eval_memory.py --distractors 50
+          python benchmarks/bench_compile.py --nodes 2000 --edges 1000 --queries 20 --max-tokens 512

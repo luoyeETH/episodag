@@ -206,6 +206,28 @@ class TestMCPStdioSubprocess(unittest.TestCase):
                 r8 = _recv_jsonl(proc)["result"]["structuredContent"]  # type: ignore[index]
                 self.assertEqual([n["node_id"] for n in r8["causal_chain"]], [epi_id, sem_id])
 
+                # Query-level memory_explain via MCP
+                _send_jsonl(
+                    proc,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 81,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "memory_explain",
+                            "arguments": {
+                                "query": "edge traffic TLS",
+                                "max_tokens": 128,
+                                "as_of": "2026-01-01T11:00:00Z",
+                            },
+                        },
+                    },
+                )
+                r81 = _recv_jsonl(proc)["result"]["structuredContent"]  # type: ignore[index]
+                self.assertEqual(r81["query"], "edge traffic TLS")
+                self.assertLessEqual(r81["used_tokens"], 128)
+                self.assertIn(sem_id, [s["node_id"] for s in r81["selected"]])
+
                 _send_jsonl(
                     proc,
                     {
@@ -216,14 +238,17 @@ class TestMCPStdioSubprocess(unittest.TestCase):
                             "name": "memory_compile",
                             "arguments": {
                                 "query": "edge traffic TLS",
-                                "max_tokens": 64,
+                                "max_tokens": 96,
                                 "as_of": "2026-01-01T11:00:00Z",
+                                "budget_mode": "exact",
                             },
                         },
                     },
                 )
                 r9 = _recv_jsonl(proc)["result"]["structuredContent"]  # type: ignore[index]
-                self.assertLessEqual(r9["used_tokens"], 64)
+                self.assertLessEqual(r9["used_tokens"], 96)
+                self.assertEqual(r9["used_tokens"], r9["rendered_tokens"])
+                self.assertEqual(r9["budget_mode"], "exact")
                 self.assertIn(sem_id, r9["text"])
 
                 # 5. memory_branch fork + memory_diff + memory_stats
@@ -328,7 +353,7 @@ class TestCLIEndToEnd(unittest.TestCase):
 
             r_init = self._run_cli("init", "--db", db, "--json")
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
-            self.assertEqual(json.loads(r_init.stdout)["schema_version"], 2)
+            self.assertEqual(json.loads(r_init.stdout)["schema_version"], 3)
 
             r_e1 = self._run_cli(
                 "ingest",
@@ -389,6 +414,17 @@ class TestCLIEndToEnd(unittest.TestCase):
                 [n["node_id"] for n in json.loads(r_exp.stdout)["causal_chain"]],
                 [e1_id, b1_id],
             )
+
+            # Query-level explain via CLI (auto-detected natural-language query + YAML output).
+            r_qexp = self._run_cli("explain", "cache backend storm", "--db", db, "--max-tokens", "256")
+            self.assertEqual(r_qexp.returncode, 0, r_qexp.stderr)
+            self.assertIn("query: cache backend storm", r_qexp.stdout)
+            self.assertIn("selected:", r_qexp.stdout)
+            self.assertIn("excluded:", r_qexp.stdout)
+
+            # Forced --node on nonexistent ID returns non-zero exit code.
+            r_bad_node = self._run_cli("explain", "does_not_exist", "--node", "--db", db)
+            self.assertEqual(r_bad_node.returncode, 1)
 
             # Branch fork + divergent semantic belief + conflict exit code 1 + merge theirs + gc.
             self.assertEqual(self._run_cli("branch", "fork", "exp", "--db", db).returncode, 0)

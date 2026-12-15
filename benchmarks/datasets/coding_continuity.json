@@ -1,0 +1,438 @@
+{
+  "name": "coding-agent-continuity-v1",
+  "description": "Deterministic bilingual coding-agent memory benchmark evaluating causal recall, bi-temporal accuracy, contradiction/supersession handling, tight token-budget efficiency, and cross-agent handoff continuity.",
+  "default_as_of": "2026-10-01T00:00:00Z",
+  "distractor_count": 180,
+  "nodes": [
+    {
+      "node_id": "pref_local_only",
+      "layer": "semantic",
+      "content": "Policy: all data must stay local on disk, offline only (要求数据本地保存离线运行).",
+      "subject": "user.policy",
+      "predicate": "locality",
+      "value": "local-only",
+      "pinned": true,
+      "confidence": 1.0,
+      "valid_from": "2026-01-01T00:00:00Z",
+      "recorded_at": "2026-01-01T00:00:00Z",
+      "tags": ["preference", "local", "offline"]
+    },
+    {
+      "node_id": "pref_code_style",
+      "layer": "semantic",
+      "content": "Style: pure Python 3.11+ stdlib core with strict mypy.",
+      "subject": "user.style",
+      "predicate": "python",
+      "value": "stdlib-mypy",
+      "pinned": true,
+      "confidence": 1.0,
+      "valid_from": "2026-01-02T00:00:00Z",
+      "recorded_at": "2026-01-02T00:00:00Z",
+      "tags": ["preference", "style", "python"]
+    },
+    {
+      "node_id": "db_plan_mysql",
+      "layer": "semantic",
+      "content": "早期计划使用 MySQL 作为存储后端 (Early plan used MySQL for storage).",
+      "subject": "project.storage",
+      "predicate": "engine",
+      "value": "mysql",
+      "confidence": 0.8,
+      "valid_from": "2026-01-10T00:00:00Z",
+      "recorded_at": "2026-01-10T00:00:00Z",
+      "tags": ["storage", "database"]
+    },
+    {
+      "node_id": "db_plan_pg",
+      "layer": "semantic",
+      "content": "Switched initial plan from MySQL to PostgreSQL for JSONB and full-text features.",
+      "subject": "project.storage",
+      "predicate": "engine",
+      "value": "postgresql",
+      "confidence": 0.85,
+      "valid_from": "2026-02-01T00:00:00Z",
+      "recorded_at": "2026-02-01T00:00:00Z",
+      "tags": ["storage", "database", "postgresql"]
+    },
+    {
+      "node_id": "epi_pg_friction",
+      "layer": "episodic",
+      "content": "Onboarding friction: Docker daemon and Postgres migrations broke single-command offline CLI setup (放弃 PostgreSQL 以降低部署成本，项目要求离线运行).",
+      "confidence": 0.95,
+      "valid_from": "2026-02-14T10:00:00Z",
+      "recorded_at": "2026-02-14T10:00:00Z",
+      "tags": ["incident", "onboarding", "postgresql"]
+    },
+    {
+      "node_id": "db_decision_sqlite",
+      "layer": "semantic",
+      "content": "Architecture decision: chose single-file SQLite WAL + FTS5 instead of PostgreSQL for zero-setup offline portability (项目最终选择 SQLite 离线单文件存储).",
+      "subject": "project.storage",
+      "predicate": "engine",
+      "value": "sqlite",
+      "confidence": 1.0,
+      "valid_from": "2026-02-14T11:00:00Z",
+      "recorded_at": "2026-02-14T11:00:00Z",
+      "derived_from": ["epi_pg_friction"],
+      "tags": ["decision", "storage", "sqlite"]
+    },
+    {
+      "node_id": "epi_redis_failed",
+      "layer": "episodic",
+      "content": "Failed attempt: Redis caching sidecar was prototyped and rejected because it requires a background network daemon (缓存方案 Redis 尝试失败并被否决).",
+      "confidence": 0.95,
+      "valid_from": "2026-03-05T14:00:00Z",
+      "recorded_at": "2026-03-05T14:00:00Z",
+      "tags": ["failed-attempt", "cache", "redis"]
+    },
+    {
+      "node_id": "epi_pickle_failed",
+      "layer": "episodic",
+      "content": "Failed attempt: pickle snapshot cache was rejected due to arbitrary code execution security risks and non-deterministic byte layout (pickle 缓存方案因安全隐患失败).",
+      "confidence": 0.95,
+      "valid_from": "2026-03-08T16:00:00Z",
+      "recorded_at": "2026-03-08T16:00:00Z",
+      "tags": ["failed-attempt", "cache", "security"]
+    },
+    {
+      "node_id": "lang_jan_python",
+      "layer": "semantic",
+      "content": "User primary backend language default is Python (我平时后端主要用 Python).",
+      "subject": "user.backend_lang",
+      "predicate": "default",
+      "value": "python",
+      "confidence": 0.9,
+      "valid_from": "2026-01-15T00:00:00Z",
+      "recorded_at": "2026-01-15T00:00:00Z",
+      "tags": ["preference", "language"]
+    },
+    {
+      "node_id": "epi_mar_learning_go",
+      "layer": "episodic",
+      "content": "Recently started learning Go concurrency patterns on weekends (最近正在学习 Go).",
+      "confidence": 0.9,
+      "valid_from": "2026-03-20T00:00:00Z",
+      "recorded_at": "2026-03-20T00:00:00Z",
+      "tags": ["learning", "go"]
+    },
+    {
+      "node_id": "lang_jun_go",
+      "layer": "semantic",
+      "content": "Global backend language default switched to Go for all new backend services (以后后端项目默认使用 Go).",
+      "subject": "user.backend_lang",
+      "predicate": "default",
+      "value": "go",
+      "confidence": 0.98,
+      "valid_from": "2026-06-01T00:00:00Z",
+      "recorded_at": "2026-06-01T00:00:00Z",
+      "derived_from": ["epi_mar_learning_go"],
+      "tags": ["preference", "language", "go"]
+    },
+    {
+      "node_id": "lang_sep_project_exception",
+      "layer": "semantic",
+      "content": "Project exception for repo episodag: keep using Python here despite global Go default (episodag 这个项目比较特殊，还是用 Python).",
+      "subject": "project.episodag.lang",
+      "predicate": "override",
+      "value": "python",
+      "confidence": 0.98,
+      "valid_from": "2026-09-01T00:00:00Z",
+      "recorded_at": "2026-09-01T00:00:00Z",
+      "tags": ["project", "exception", "python"]
+    },
+    {
+      "node_id": "region_us_east",
+      "layer": "semantic",
+      "content": "Primary database write region is us-east-1.",
+      "subject": "infra.db_region",
+      "predicate": "primary",
+      "value": "us-east-1",
+      "confidence": 0.95,
+      "valid_from": "2026-01-01T00:00:00Z",
+      "recorded_at": "2026-01-01T00:00:00Z",
+      "tags": ["infra", "region"]
+    },
+    {
+      "node_id": "epi_us_latency",
+      "layer": "episodic",
+      "content": "Alert: sustained 1400ms p99 write latency spike on us-east-1 storage volume after BGP route flap.",
+      "confidence": 0.98,
+      "valid_from": "2026-04-10T09:00:00Z",
+      "recorded_at": "2026-04-10T09:00:00Z",
+      "tags": ["incident", "latency", "bgp"]
+    },
+    {
+      "node_id": "region_eu_central",
+      "layer": "semantic",
+      "content": "Primary database write region failed over to eu-central-1.",
+      "subject": "infra.db_region",
+      "predicate": "primary",
+      "value": "eu-central-1",
+      "confidence": 0.98,
+      "valid_from": "2026-04-10T09:10:00Z",
+      "recorded_at": "2026-04-10T09:10:00Z",
+      "derived_from": ["epi_us_latency"],
+      "tags": ["infra", "region", "failover"]
+    },
+    {
+      "node_id": "epi_eu_maintenance",
+      "layer": "episodic",
+      "content": "Scheduled European datacenter fiber cut forced planned migration to Tokyo standby.",
+      "confidence": 0.95,
+      "valid_from": "2026-08-01T02:00:00Z",
+      "recorded_at": "2026-08-01T02:00:00Z",
+      "tags": ["maintenance", "migration"]
+    },
+    {
+      "node_id": "region_ap_northeast",
+      "layer": "semantic",
+      "content": "Primary database write region migrated to ap-northeast-1.",
+      "subject": "infra.db_region",
+      "predicate": "primary",
+      "value": "ap-northeast-1",
+      "confidence": 1.0,
+      "valid_from": "2026-08-01T03:00:00Z",
+      "recorded_at": "2026-08-01T03:00:00Z",
+      "derived_from": ["epi_eu_maintenance"],
+      "tags": ["infra", "region", "failover"]
+    },
+    {
+      "node_id": "auth_old_hs256",
+      "layer": "semantic",
+      "content": "API gateway signs session tokens with symmetric HS256 shared secret.",
+      "subject": "auth.jwt",
+      "predicate": "algorithm",
+      "value": "HS256",
+      "confidence": 0.9,
+      "valid_from": "2026-01-20T00:00:00Z",
+      "recorded_at": "2026-01-20T00:00:00Z",
+      "tags": ["auth", "jwt"]
+    },
+    {
+      "node_id": "epi_audit_finding",
+      "layer": "episodic",
+      "content": "Security penetration test flagged shared-secret key distribution across worker microservices.",
+      "confidence": 1.0,
+      "valid_from": "2026-05-12T15:00:00Z",
+      "recorded_at": "2026-05-12T15:00:00Z",
+      "tags": ["security", "pentest"]
+    },
+    {
+      "node_id": "auth_new_ed25519",
+      "layer": "semantic",
+      "content": "API gateway signs session tokens with asymmetric Ed25519 keys rotated weekly.",
+      "subject": "auth.jwt",
+      "predicate": "algorithm",
+      "value": "Ed25519",
+      "confidence": 1.0,
+      "valid_from": "2026-05-13T10:00:00Z",
+      "recorded_at": "2026-05-13T10:00:00Z",
+      "derived_from": ["epi_audit_finding"],
+      "tags": ["auth", "jwt", "security"]
+    },
+    {
+      "node_id": "wrk_open_bug_budget",
+      "layer": "working",
+      "content": "Open bug: ContextCompiler must enforce rendered-text token ceiling after adding headers and edge lines.",
+      "confidence": 1.0,
+      "valid_from": "2026-09-29T18:00:00Z",
+      "recorded_at": "2026-09-29T18:00:00Z",
+      "tags": ["bug", "compiler", "handoff"]
+    },
+    {
+      "node_id": "wrk_next_step_eval",
+      "layer": "working",
+      "content": "Next step for Codex handoff: finish benchmarks/eval_memory.py and verify Recall@K plus temporal accuracy.",
+      "confidence": 1.0,
+      "valid_from": "2026-09-30T20:00:00Z",
+      "recorded_at": "2026-09-30T20:00:00Z",
+      "tags": ["next-step", "handoff", "benchmark"]
+    },
+    {
+      "node_id": "noise_verbose_log_1",
+      "layer": "episodic",
+      "content": "Verbose CI build log for sqlite storage engine test run #412: compiled 148 fixtures, verified checksums a1b2c3d4 e5f60708, dumped verbose environment variables PATH PYTHONPATH VIRTUAL_ENV LC_ALL, printed 60 lines of unrelated pytest deprecation warnings and timing histograms across five worker threads without any architecture decisions or failures.",
+      "confidence": 0.4,
+      "valid_from": "2026-09-28T12:00:00Z",
+      "recorded_at": "2026-09-28T12:00:00Z",
+      "tags": ["ci", "log"]
+    },
+    {
+      "node_id": "noise_verbose_log_2",
+      "layer": "episodic",
+      "content": "Verbose deployment trace for auth gateway JWT signing smoke test #889: checked health endpoint 200 OK twenty times, logged container digest sha256:99887766554433221100, rotated staging TLS cert bundle, cleared temporary scratch directories, emitted debug metrics for HTTP keep-alive pools and socket timeouts with no errors.",
+      "confidence": 0.4,
+      "valid_from": "2026-09-28T13:00:00Z",
+      "recorded_at": "2026-09-28T13:00:00Z",
+      "tags": ["ci", "log"]
+    }
+  ],
+  "queries": [
+    {
+      "id": "q_sqlite_why_en",
+      "category": "causal",
+      "query": "why did the project choose sqlite storage engine",
+      "max_tokens": 256,
+      "gold_ids": ["db_decision_sqlite", "epi_pg_friction"],
+      "forbidden_ids": ["db_plan_mysql", "db_plan_pg"]
+    },
+    {
+      "id": "q_sqlite_why_zh",
+      "category": "multilingual",
+      "query": "为什么项目选择 SQLite?",
+      "max_tokens": 256,
+      "gold_ids": ["db_decision_sqlite", "epi_pg_friction", "pref_local_only"],
+      "forbidden_ids": ["db_plan_mysql", "db_plan_pg"]
+    },
+    {
+      "id": "q_sqlite_contradiction",
+      "category": "contradiction",
+      "query": "current project storage engine mysql postgresql sqlite",
+      "max_tokens": 256,
+      "gold_ids": ["db_decision_sqlite"],
+      "forbidden_ids": ["db_plan_mysql", "db_plan_pg"]
+    },
+    {
+      "id": "q_storage_as_of_jan",
+      "category": "temporal",
+      "query": "project storage engine",
+      "as_of": "2026-01-20T00:00:00Z",
+      "max_tokens": 256,
+      "gold_ids": ["db_plan_mysql"],
+      "forbidden_ids": ["db_plan_pg", "db_decision_sqlite"]
+    },
+    {
+      "id": "q_storage_as_of_feb05",
+      "category": "temporal",
+      "query": "project storage engine postgresql",
+      "as_of": "2026-02-05T00:00:00Z",
+      "max_tokens": 256,
+      "gold_ids": ["db_plan_pg"],
+      "forbidden_ids": ["db_plan_mysql", "db_decision_sqlite"]
+    },
+    {
+      "id": "q_failed_caches_en",
+      "category": "causal",
+      "query": "which cache approaches failed and were rejected",
+      "max_tokens": 256,
+      "gold_ids": ["epi_redis_failed", "epi_pickle_failed"],
+      "forbidden_ids": []
+    },
+    {
+      "id": "q_failed_caches_zh",
+      "category": "multilingual",
+      "query": "之前哪些缓存方案尝试失败被否决了?",
+      "max_tokens": 256,
+      "gold_ids": ["epi_redis_failed", "epi_pickle_failed"],
+      "forbidden_ids": []
+    },
+    {
+      "id": "q_lang_current_en",
+      "category": "contradiction",
+      "query": "user global default backend language python go",
+      "max_tokens": 256,
+      "gold_ids": ["lang_jun_go"],
+      "forbidden_ids": ["lang_jan_python"]
+    },
+    {
+      "id": "q_lang_current_zh",
+      "category": "multilingual",
+      "query": "以后后端项目默认使用什么语言?",
+      "max_tokens": 256,
+      "gold_ids": ["lang_jun_go"],
+      "forbidden_ids": ["lang_jan_python"]
+    },
+    {
+      "id": "q_lang_as_of_apr",
+      "category": "temporal",
+      "query": "backend language default python go",
+      "as_of": "2026-04-01T00:00:00Z",
+      "max_tokens": 256,
+      "gold_ids": ["lang_jan_python"],
+      "forbidden_ids": ["lang_jun_go", "lang_sep_project_exception"]
+    },
+    {
+      "id": "q_lang_project_override",
+      "category": "contradiction",
+      "query": "episodag project language override python go",
+      "max_tokens": 256,
+      "gold_ids": ["lang_sep_project_exception", "lang_jun_go"],
+      "forbidden_ids": ["lang_jan_python"]
+    },
+    {
+      "id": "q_region_current",
+      "category": "contradiction",
+      "query": "primary database write region failover",
+      "max_tokens": 256,
+      "gold_ids": ["region_ap_northeast", "epi_eu_maintenance"],
+      "forbidden_ids": ["region_us_east", "region_eu_central"]
+    },
+    {
+      "id": "q_region_as_of_mar",
+      "category": "temporal",
+      "query": "primary database write region",
+      "as_of": "2026-03-01T00:00:00Z",
+      "max_tokens": 256,
+      "gold_ids": ["region_us_east"],
+      "forbidden_ids": ["region_eu_central", "region_ap_northeast"]
+    },
+    {
+      "id": "q_region_as_of_may",
+      "category": "temporal",
+      "query": "primary database write region failover",
+      "as_of": "2026-05-01T00:00:00Z",
+      "max_tokens": 256,
+      "gold_ids": ["region_eu_central", "epi_us_latency"],
+      "forbidden_ids": ["region_us_east", "region_ap_northeast"]
+    },
+    {
+      "id": "q_auth_current_causal",
+      "category": "causal",
+      "query": "api gateway jwt session token signing algorithm",
+      "max_tokens": 256,
+      "gold_ids": ["auth_new_ed25519", "epi_audit_finding"],
+      "forbidden_ids": ["auth_old_hs256"]
+    },
+    {
+      "id": "q_auth_as_of_mar",
+      "category": "temporal",
+      "query": "api gateway jwt session token signing algorithm",
+      "as_of": "2026-03-01T00:00:00Z",
+      "max_tokens": 256,
+      "gold_ids": ["auth_old_hs256"],
+      "forbidden_ids": ["auth_new_ed25519"]
+    },
+    {
+      "id": "q_handoff_codex",
+      "category": "handoff",
+      "query": "codex handoff open bug compiler token ceiling next step benchmark",
+      "max_tokens": 256,
+      "gold_ids": ["wrk_open_bug_budget", "wrk_next_step_eval", "pref_code_style"],
+      "forbidden_ids": []
+    },
+    {
+      "id": "q_tight_budget_sqlite",
+      "category": "budget",
+      "query": "sqlite storage engine decision offline",
+      "max_tokens": 180,
+      "gold_ids": ["db_decision_sqlite"],
+      "forbidden_ids": ["db_plan_mysql", "db_plan_pg", "noise_verbose_log_1"]
+    },
+    {
+      "id": "q_tight_budget_auth",
+      "category": "budget",
+      "query": "auth gateway jwt signing algorithm",
+      "max_tokens": 180,
+      "gold_ids": ["auth_new_ed25519"],
+      "forbidden_ids": ["auth_old_hs256", "noise_verbose_log_2"]
+    },
+    {
+      "id": "q_local_policy_zh",
+      "category": "multilingual",
+      "query": "用户要求数据本地保存离线运行",
+      "max_tokens": 180,
+      "gold_ids": ["pref_local_only"],
+      "forbidden_ids": []
+    }
+  ]
+}

@@ -201,15 +201,27 @@ def run_benchmark(
                 if b1.receipt.determinism_hash != b2.receipt.determinism_hash or b1.text != b2.text:
                     raise AssertionError(f"Determinism violation on query {query!r}")
                 determinism_checks += 1
-                if b1.used_tokens > max_tokens:
-                    raise AssertionError(f"Token ceiling violated: {b1.used_tokens} > {max_tokens}")
+                actual_k_tokens = mem.tokenizer.count_tokens(b1.text) if b1.text else 0
+                if b1.used_tokens > max_tokens or actual_k_tokens > max_tokens:
+                    raise AssertionError(
+                        f"Rendered token ceiling violated: used={b1.used_tokens}, "
+                        f"actual={actual_k_tokens}, max={max_tokens}"
+                    )
+                if b1.used_tokens != actual_k_tokens:
+                    raise AssertionError(
+                        f"Reported used_tokens mismatch: used={b1.used_tokens}, actual={actual_k_tokens}"
+                    )
                 budget_checks += 1
 
                 tg0 = time.perf_counter()
                 bg = mem.compile(query, max_tokens=max_tokens, as_of=as_of_ts, packing="greedy")
                 greedy_latencies.append((time.perf_counter() - tg0) * 1000.0)
-                if bg.used_tokens > max_tokens:
-                    raise AssertionError(f"Greedy token ceiling violated: {bg.used_tokens} > {max_tokens}")
+                actual_g_tokens = mem.tokenizer.count_tokens(bg.text) if bg.text else 0
+                if bg.used_tokens > max_tokens or actual_g_tokens > max_tokens:
+                    raise AssertionError(
+                        f"Greedy rendered token ceiling violated: used={bg.used_tokens}, "
+                        f"actual={actual_g_tokens}, max={max_tokens}"
+                    )
 
             t_fork_0 = time.perf_counter()
             mem.fork("speculative-bench", from_branch="main")
