@@ -1,0 +1,35 @@
+# Known Limitations & Explicit Non-Goals
+
+Engineering credibility depends on being transparent about what a system **cannot** do today, where it underperforms, and which trade-offs are intentional. This document catalogs the real, code-verified limitations of `episodag v0.4.2` alongside features we deliberately choose **not** to build.
+
+---
+
+## 1. Current Limitations (`v0.4.2`)
+
+| Area | Current Behavior in `v0.4.2` | Impact | Planned Mitigation |
+| --- | --- | --- | --- |
+| **Rendered Token Budget** | `ContextCompiler.compile()` packs and asserts `used_tokens <= max_tokens` using stored per-node `content` token counts *before* `_render_context()` appends headers (`[layer\|node_id\|...]`), `(subject predicate value)`, and `[edge]` lines. | Actual rendered `bundle.text` token count can exceed `max_tokens`, especially at small budgets (`64`–`256` tokens). | **P0 in `v0.5.0`**: Count rendered item + edge tokens inside `ContextCompiler`, perform final post-render count + deterministic trim, and distinguish estimated vs. exact (`tiktoken`) modes. See [ADR 003](./design-decisions/003-token-budget-strategy.md). |
+| **Chinese / CJK & Non-Latin Lexical Search** | `storage.py` (`_FTS_TOKEN_RE = r"[A-Za-z0-9_]+"`) and `scoring.py` (`_TERM_RE = r"[a-z0-9]+(?:_[a-z0-9]+)*"`) strip non-ASCII tokens; `nodes_fts` uses `porter unicode61` without CJK tokenization. | Pure Chinese/Japanese/Korean queries degrade to empty lexical queries (falling back to recent nodes); mixed queries like `"为什么选择 SQLite?"` only match `"sqlite"`. | **P0 in `v0.5.0`**: Add zero-dependency CJK character/bigram tokenization for both TF-IDF and FTS5 indexing/querying, plus multilingual unit tests. |
+| **Default Tokenizer Calibration** | `DefaultTokenizer` splits on ASCII identifiers and counts every non-ASCII character or punctuation mark as 1 token. | Underestimates real BPE token counts for CJK text, multi-codepoint Emoji/ZWJ sequences, and dense code/JSON. | **P0 in `v0.5.0`**: Recalibrate `DefaultTokenizer` heuristics for CJK/code/JSON/Emoji + provide optional exact `tiktoken` adapter (`episodag[tiktoken]`). |
+| **Query-Level `explain`** | `episodag explain <node_id>` explains a single node's causal lineage; query-level selection/eviction reasoning only appears inside `compile --receipt`. | Developers cannot yet run `episodag explain "why did we pick SQLite?"` for a direct human-readable selected/excluded retrieval breakdown. | **P0 in `v0.5.0`**: Support natural-language query explanation in CLI, SDK, and MCP directly backed by `ProvenanceReceipt`. |
+| **Retrieval Quality Benchmarks** | `benchmarks/bench_compile.py` measures synthetic throughput, compile latency (`p50`/`p95`/`p99`), determinism, and DB size—not retrieval accuracy. | No published `Recall@K`, `Precision@K`, `Temporal Accuracy`, or `Contradiction Accuracy` comparison against baselines yet. | **P0 in `v0.5.0`**: Ship reproducible quality benchmarks comparing naive concat, raw FTS5, flat vector retrieval, and `episodag` on coding-agent and public datasets. See [Benchmarks](./benchmarks/README.md). |
+| **Pure-Lexical Default Recall** | Without a user-supplied `Embedder`, retrieval relies on BM25 + TF-IDF + causal proximity. | Fails when a query uses pure paraphrases or synonyms with zero lexical overlap and no causal link to the target memory. | **Intentional core trade-off**: Core stays zero-dep and offline-first; plug in any local or remote `Embedder` via the `Embedder` protocol (vectors auto-cache in SQLite). |
+| **Heuristic Contradiction Detection** | `beliefs_contradict()` in `graph.py` detects structured `(subject, predicate, value)` mismatches and English antonym/negation flips. | Free-form prose contradictions without matching `subject`/`predicate` (or non-English negation) are not auto-superseded. | **Partial in `v0.7.0`**: Keep deterministic structured reconciliation in core; support optional LLM/rule extractor plugins for free-form text while marking `source = agent_inferred`. |
+| **No First-Class Scope Hierarchy** | Isolation today relies on `branch` names and `tags`; there are no first-class `global`, `workspace`, `project`, or `session` columns. | Project-specific overrides (e.g., "use Python for *this* repo even though global default is Go") require manual subject naming or separate branches. | **Planned in `v0.6.0`–`v0.7.0`**: Schema `v3` additive migration with 4-level scope isolation and hierarchical precedence (`session > project > workspace > global`). |
+| **No Automatic Memory Extraction** | Callers or MCP agents must explicitly invoke `ingest` / `link` (or upcoming `remember` / `checkpoint`). | Passive chat transcripts are not automatically distilled into structured beliefs. | **Planned in `v0.7.0`**: Optional extraction plugin interface that explicitly separates `explicit_user_statement`, `agent_inferred`, and `external_document` to prevent memory poisoning. |
+| **Full-Copy Branching & Snapshots** | `fork()` and `snapshot()` copy all rows of the source branch in SQLite (`O(N)` per fork/snapshot) rather than using copy-on-write Merkle pages. | Fast at personal/project scale (~200 ms for 10,000 nodes), but creating hundreds of forks/snapshots on large stores grows disk usage linearly. | **Acceptable for local-first scale** (`1k`–`100k` nodes); `gc --vacuum` reclaims pruned data. Structural CoW deduplication may be evaluated post-`v0.9.0` if real workloads demand it. |
+| **Single-Writer SQLite Concurrency** | SQLite WAL allows concurrent readers but serializes writers (`busy_timeout = 5000` ms). | Works smoothly for 1–4 local agents (Claude Code, Codex, Cursor) sharing one DB, but will contend under high-QPS multi-process write bursts. | **Intentional architectural boundary**: See [ADR 001](./design-decisions/001-why-sqlite.md). |
+
+---
+
+## 2. Explicit Non-Goals (What We Will Not Build)
+
+To keep `episodag` sharp, lightweight, and faithful to **local-first, model-agnostic, Git-for-AI-memory** principles, the following are explicitly **out of scope**:
+
+- **No native iOS / mobile client**: `episodag` is developer and agent infrastructure (CLI, Python SDK, MCP Server, and an eventual local browser dashboard).
+- **No custom or hosted LLM**: Memory infrastructure must remain completely model-agnostic; core operations must always work offline with zero model dependencies.
+- **No custom vector database engine**: `episodag` stores optional cached embeddings in SQLite and delegates specialized billion-scale ANN workloads to dedicated vector databases.
+- **No cloud SaaS subscription or mandatory hosted sync**: Your memory belongs on your local disk as a portable SQLite file; any future backup/sync (`v0.9.0`) will be portable and user-controlled.
+- **No multi-tenant RBAC / enterprise permission system**: Designed for individual developers and local agent workflows, not centralized multi-organization governance.
+- **No complex distributed consensus architecture**: No Raft clusters, sharded brokers, or multi-region replication daemons.
+- **No full-featured AI chat client**: `episodag` plugs *into* Claude Code, Codex, Cursor, and custom agents via MCP—it does not try to replace them.

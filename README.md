@@ -2,52 +2,73 @@
 
 [![CI](https://github.com/luoyeETH/episodag/actions/workflows/ci.yml/badge.svg)](https://github.com/luoyeETH/episodag/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Dependencies: Zero](https://img.shields.io/badge/runtime%20deps-0%20(stdlib%20only)-2ea44f)](./pyproject.toml)
+[![Dependencies: Zero](https://img.shields.io/badge/core%20deps-0%20(stdlib%20only)-2ea44f)](./pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-**Deterministic SQLite Causal-Episodic Memory & Context Compiler (+ Built-in MCP Server).**
+**Switch models. Keep your memory.**
 
-Local-first agent memory with typed causal provenance, bi-temporal belief revision, Git-like memory branching, and deterministic token-budget context compilation — **zero external databases, zero mandatory LLM or API keys, 100% pure Python stdlib core**.
+*Git for AI Memory* — a local-first, model-agnostic SQLite causal-episodic memory layer, deterministic context compiler, and built-in MCP server that lets your AI agents share continuous, auditable memory across models, tools, and sessions.
+
+**Zero external databases. Zero mandatory API keys. 100% pure Python stdlib core.**
+
+---
+
+## The Problem: Context Dies When You Switch Models
+
+Suppose you spend today building a service in **Claude Code**. Over the session, you debate the architecture, choose SQLite over PostgreSQL for offline portability, try and reject two caching strategies, fix three bugs, and leave two follow-up tasks for tomorrow.
+
+Tomorrow your Claude quota runs out, so you switch to **Codex** or **Cursor** and type:
+
+> *"Continue yesterday's work."*
+
+Without a shared, model-independent memory layer, the new agent starts from scratch—and you spend twenty minutes re-explaining decisions, preferences, and dead ends.
+
+With `episodag` mounted over MCP against a single local SQLite file, the next agent immediately knows:
+
+- **Where the project currently stands** and what was finished vs. pending.
+- **Why** you chose SQLite over PostgreSQL—linked to the underlying constraints and episodes.
+- **Which approaches were already tried and rejected**, so the agent does not repeat dead ends.
+- **Which bugs remain open** and what caused them.
+- **Your durable coding style and preferences**, separated from superseded historical facts.
+- **What you planned to do next.**
+
+---
+
+## Cross-Agent Memory Architecture
+
+```mermaid
+flowchart LR
+    CC["Claude Code"] --> MCP["episodag MCP Server (stdio)"]
+    CX["Codex"] --> MCP
+    CU["Cursor"] --> MCP
+    OT["Other AI Clients / Python SDK"] --> MCP
+
+    MCP --> Engine["Retrieval & Deterministic Context Compiler"]
+    Engine --> DB[("Single Local SQLite DB (WAL + FTS5)")]
+
+    DB --> Pref["Durable Preferences & Invariants"]
+    DB --> Dec["Project Decisions & Bi-Temporal Beliefs"]
+    DB --> Hist["Causal History, Episodes & Failed Attempts"]
+```
+
+For a deep dive into internal modules, schema design, scoring math, and compilation invariants, see [docs/architecture.md](./docs/architecture.md).
 
 ---
 
 ## Why `episodag`?
 
-Most agent memory layers treat memory as a flat vector bucket or require cloud APIs and external graph databases on every write. When an agent makes a bad decision, you cannot explain *why* a stale fact entered the prompt, *which* observation caused a belief update, or *reproduce* the exact context window under a strict token budget.
+Most agent memory layers treat memory as a flat vector bucket or require cloud APIs and external graph databases on every write. When an agent makes a bad decision, you cannot inspect *why* a stale fact entered the prompt, *which* observation triggered a belief update, or *reproduce* the exact context bundle under a budget.
 
-`episodag` models agent state as a local-first SQLite **Causal-Episodic DAG** paired with a **deterministic context compiler**:
+`episodag` treats agent memory like version-controlled source code (**Git for AI Memory**):
 
-- **4 Explicit Memory Layers**: `working` scratchpad, append-only `episodic` event log, bi-temporal `semantic` belief nodes (`valid_from` / `valid_to` + `recorded_at`), and typed causal DAG edges (`caused_by`, `supports`, `contradicts`, `supersedes`, `derived_from`).
-- **Cycle-Free Causal Provenance & `explain()`**: Enforces acyclicity on causal lineage edges, detects contradicting semantic beliefs automatically, closes superseded beliefs with `valid_to` while preserving full audit history, and traces minimal causal chains.
-- **Deterministic Token-Budget Context Compiler**: Combines SQLite FTS5 BM25 + zero-dep TF-IDF cosine (plus optional pluggable `Embedder` & `Tokenizer` protocols) multiplicatively with causal proximity, layer-aware temporal decay, confidence, and pin priority — packing under a hard `used_tokens <= max_tokens` ceiling with exact 0/1 knapsack DP and returning a SHA-256 **`ProvenanceReceipt`** explaining every included and evicted candidate (`budget_exceeded`, `superseded`, `low_score`, `branch_excluded`, `not_yet_valid`, `layer_excluded`).
-- **Git-Like Memory Branching**: `fork`, `checkout`, `diff`, `merge` (with semantic contradiction & causal cycle detection across `fail_on_conflict`, `ours`, `theirs`, and `latest_timestamp`), and atomic `snapshot` / `rollback` for safe speculative planning.
-- **Built-in Zero-Dep MCP Server**: Mount directly into Claude Code, Cursor, or Codex via `episodag serve-mcp` over `stdio` JSON-RPC 2.0 (supporting both newline-delimited JSON and `Content-Length` framing).
+- **4 Explicit Memory Layers**: `working` scratchpad, append-only `episodic` event log, bi-temporal `semantic` beliefs (`valid_from` / `valid_to` + `recorded_at`), and typed causal DAG edges (`caused_by`, `supports`, `contradicts`, `supersedes`, `derived_from`).
+- **Cycle-Free Causal Provenance & `explain()`**: Enforces acyclicity on lineage edges (`caused_by`, `derived_from`, `supersedes`), detects contradicting semantic beliefs automatically, closes superseded beliefs with `valid_to` while preserving full audit history, and traces minimal causal chains.
+- **Deterministic Token-Budget Context Compiler**: Combines SQLite FTS5 BM25 + zero-dep TF-IDF cosine (plus optional pluggable `Embedder` & `Tokenizer` protocols) multiplicatively with causal proximity, layer-aware temporal decay, confidence, and pin priority—packing with exact 0/1 knapsack DP and returning a SHA-256 **`ProvenanceReceipt`** explaining every included and evicted candidate (`budget_exceeded`, `superseded`, `low_score`, `branch_excluded`, `not_yet_valid`, `layer_excluded`).
+- **Git-Like Memory Branching**: `fork`, `checkout`, `diff`, `merge` (with semantic contradiction and causal cycle detection across `fail_on_conflict`, `ours`, `theirs`, and `latest_timestamp`), and atomic `snapshot` / `rollback` for speculative exploration.
+- **Built-In Zero-Dep MCP Server**: Mount directly into Claude Code, Codex, or Cursor via `episodag serve-mcp` over `stdio` JSON-RPC 2.0 (supporting both newline-delimited JSON and `Content-Length` framing).
+- **Pure Stdlib Core, Optional Adapters**: Zero third-party runtime dependencies in the core package; exact tokenizers (e.g., `tiktoken`), neural embeddings, and future extractors plug in via minimal PEP 544 protocols or optional extras without forcing cloud lock-in.
 
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Agent["Agent / IDE Client"] -->|"Python SDK / CLI / MCP stdio"| Facade["Episodag Engine"]
-
-    subgraph Store["SQLite WAL + FTS5 Store"]
-        Working["Working Scratchpad"]
-        Episodic["Episodic Event Log"]
-        Semantic["Bi-Temporal Semantic Beliefs"]
-        DAG["Typed Causal DAG Edges"]
-        Snaps["Branches & Immutable Snapshots"]
-    end
-
-    Facade -->|"Ingest & Reconcile"| Store
-    Facade -->|"Cycle Check & explain()"| Graph["CausalGraph"]
-    Facade -->|"fork / diff / merge / rollback"| Branch["BranchManager"]
-
-    Store -->|"FTS5 BM25 + Pinned + Causal Seeds"| Scorer["HybridScorer (BM25 + TF-IDF + Optional Embedder)"]
-    Graph -->|"Hop Proximity & Ancestors"| Scorer
-    Scorer -->|"Deterministic Tie-Break by node_id"| Compiler["ContextCompiler (0/1 Knapsack / Greedy)"]
-    Compiler -->|"Strict <= max_tokens"| Bundle["ContextBundle + ProvenanceReceipt (SHA-256)"]
-```
+> **Honest status (`v0.4.2`):** Core local storage, causal DAG, bi-temporal belief revision, branching/merging, deterministic context compilation, CLI, and 7-tool MCP server ship today. Strict *post-render* token recounting, CJK lexical indexing, query-level `explain`, public retrieval-quality benchmarks, first-class project/session scopes, and high-level `checkpoint` / `handoff` / `resume` workflows are tracked openly on the [Roadmap](./docs/roadmap.md) and documented in [Known Limitations](./docs/limitations.md).
 
 ---
 
@@ -56,19 +77,19 @@ flowchart LR
 | Capability | `episodag` | Mem0 | Graphiti | Flat Vector RAG |
 | --- | --- | --- | --- | --- |
 | External DB required | **None (single SQLite file)** | Vector DB / cloud | Neo4j / FalkorDB | Vector DB |
-| LLM call required on every write | **No (zero API keys)** | Yes | Yes | Optional |
+| Works 100% offline / zero API keys | **Yes (pure stdlib core)** | No (LLM on write) | No (LLM on write) | Optional |
+| Cross-agent shared local store (MCP) | **Built-in `stdio` MCP** | Separate | Separate | No |
 | Bi-temporal `as_of` time travel | **Yes (`valid_from`/`valid_to` + `recorded_at`)** | No | Yes | No |
 | Cycle-enforced causal DAG & `explain()` | **Yes** | No | Partial | No |
-| Deterministic token-budget compiler (`<= max_tokens`) | **Yes (0/1 knapsack + SHA-256 hash)** | Top-K only | Top-K only | Top-K only |
+| Deterministic token-budget compiler | **Yes (0/1 knapsack + SHA-256 receipt)** | Top-K only | Top-K only | Top-K only |
 | Exact inclusion/eviction `ProvenanceReceipt` | **Yes** | No | No | No |
 | Git-like `fork` / `diff` / `merge` / `rollback` | **Yes (with conflict detection)** | No | No | No |
-| Built-in zero-dep `stdio` MCP server | **Yes (7 tools)** | Separate | Separate | No |
 
 ---
 
 ## Installation
 
-Requires **Python 3.11+** (tested on 3.11, 3.12, and 3.13) with SQLite FTS5 enabled (bundled with standard Python builds). Zero third-party runtime dependencies.
+Requires **Python 3.11+** (tested on 3.11, 3.12, and 3.13) with SQLite FTS5 enabled (bundled with standard Python builds). Zero third-party core runtime dependencies.
 
 ```bash
 git clone https://github.com/luoyeETH/episodag.git
@@ -86,72 +107,117 @@ PYTHONPATH=src python3 -m episodag demo
 
 ## Quickstart
 
-### 1. Python SDK
+### 1. Share One Memory Store Across Claude Code, Codex, and Cursor (MCP)
+
+Point every MCP-capable client at the **same local SQLite database**:
+
+```json
+{
+  "mcpServers": {
+    "episodag": {
+      "command": "episodag",
+      "args": ["serve-mcp", "--db", "/path/to/shared-memory.db"]
+    }
+  }
+}
+```
+
+Or without a global install:
+
+```json
+{
+  "mcpServers": {
+    "episodag": {
+      "command": "python3",
+      "args": ["-m", "episodag", "serve-mcp", "--db", "/path/to/shared-memory.db"],
+      "env": {
+        "PYTHONPATH": "/path/to/episodag/src"
+      }
+    }
+  }
+}
+```
+
+#### Currently Exposed MCP Tools (`v0.4.2`)
+
+| Tool | Purpose |
+| --- | --- |
+| `memory_ingest` | Store a `working`, `episodic`, or bi-temporal `semantic` node with causal links & auto-supersession |
+| `memory_link` | Add a typed edge (`caused_by`, `supports`, `contradicts`, `supersedes`, `derived_from`) with cycle enforcement |
+| `memory_compile` | Deterministically compile a token-bounded context bundle + `ProvenanceReceipt` |
+| `memory_explain` | Trace minimal causal chain, supporting/contradicting evidence, and supersession lineage |
+| `memory_branch` | Execute `list`, `fork`, `checkout`, `snapshot`, `list_snapshots`, `rollback`, `merge`, or `delete` |
+| `memory_diff` | Diff two branches including semantic contradiction & cycle conflict preview |
+| `memory_stats` | Inspect schema version, branch count, layer distribution, edge counts, and DB size |
+
+See [docs/case-studies/claude-code-to-codex-handoff.md](./docs/case-studies/claude-code-to-codex-handoff.md) for a full Claude Code → Codex continuity walkthrough (both current `v0.4.2` usage and the upcoming `v0.6.0` `handoff` / `resume` workflow).
+
+### 2. Python SDK
 
 ```python
-from episodag import Episodag, MergeStrategy
+from episodag import Episodag
 
 with Episodag("agent_memory.db") as mem:
-    # Pin an operational invariant
+    # Pin a durable user preference / invariant
     mem.add_belief(
-        "Never execute destructive DDL on primary during incident mitigation.",
-        subject="ops.policy",
-        predicate="ddl_guard",
-        value="read-only",
+        "All agent memory must stay local-first with zero external DB daemons.",
+        subject="project.storage",
+        predicate="constraint",
+        value="local-only",
         pinned=True,
         valid_from="2026-01-01T00:00:00Z",
         recorded_at="2026-01-01T00:00:00Z",
     )
 
-    # Record initial belief and causal incident chain
+    # Record an early architecture plan
     mem.add_belief(
-        "Primary DB write region is us-east-1.",
-        subject="db.region",
-        predicate="is",
-        value="us-east-1",
-        valid_from="2026-01-01T00:00:00Z",
-        recorded_at="2026-01-01T00:00:00Z",
+        "Planned to use PostgreSQL for memory persistence.",
+        subject="project.storage",
+        predicate="engine",
+        value="postgresql",
+        valid_from="2026-01-02T00:00:00Z",
+        recorded_at="2026-01-02T00:00:00Z",
     )
-    incident = mem.add_episode(
-        "Observed 950ms p99 write latency on us-east-1 primary.",
-        valid_from="2026-01-10T09:00:00Z",
-        recorded_at="2026-01-10T09:00:00Z",
+
+    # Record the observation that triggered a decision change
+    episode = mem.add_episode(
+        "PostgreSQL setup added Docker and migration friction for local CLI users.",
+        valid_from="2026-01-05T10:00:00Z",
+        recorded_at="2026-01-05T10:00:00Z",
     )
 
     # Automatic contradiction detection closes the old belief with valid_to while keeping audit history
-    current = mem.add_belief(
-        "Primary DB write region is eu-central-1.",
-        subject="db.region",
-        predicate="is",
-        value="eu-central-1",
-        valid_from="2026-01-10T09:05:00Z",
-        recorded_at="2026-01-10T09:05:00Z",
-        derived_from=[incident.node_id],
+    decision = mem.add_belief(
+        "Chose single-file SQLite WAL + FTS5 for zero-setup offline portability.",
+        subject="project.storage",
+        predicate="engine",
+        value="sqlite",
+        valid_from="2026-01-05T10:15:00Z",
+        recorded_at="2026-01-05T10:15:00Z",
+        derived_from=[episode.node_id],
     )
 
-    # Bi-temporal time travel
-    before = mem.list_nodes(subject="db.region", as_of="2026-01-10T08:00:00Z")
-    after = mem.list_nodes(subject="db.region", as_of="2026-01-10T09:30:00Z")
-    assert [n.value for n in before] == ["us-east-1"]
-    assert [n.value for n in after] == ["eu-central-1"]
+    # Bi-temporal time travel: what did we believe before vs. after the decision?
+    before = mem.list_nodes(subject="project.storage", predicate="engine", as_of="2026-01-03T00:00:00Z")
+    after = mem.list_nodes(subject="project.storage", predicate="engine", as_of="2026-01-06T00:00:00Z")
+    assert [n.value for n in before] == ["postgresql"]
+    assert [n.value for n in after] == ["sqlite"]
 
     # Causal explanation
-    explanation = mem.explain(current.node_id)
-    print(explanation.summary)
+    print(mem.explain(decision.node_id).summary)
 
     # Deterministic token-bounded compilation with exact provenance receipt
     bundle = mem.compile(
-        "primary db region latency",
-        max_tokens=64,
-        as_of="2026-01-10T09:30:00Z",
+        "why did we choose sqlite storage",
+        max_tokens=80,
+        as_of="2026-01-06T00:00:00Z",
     )
-    assert bundle.used_tokens <= 64
     print(bundle.text)
     print("Receipt hash:", bundle.receipt.determinism_hash)
     print("Evicted:", bundle.receipt.evicted_by_reason())
 ```
 
-### 2. CLI Workflow
+### 3. CLI Workflow
 
 ```bash
 $ episodag init --db agent.db
@@ -188,58 +254,44 @@ evicted_by_reason={'superseded': 1}
   - sem_3b6922e52a44218a (main) [superseded] cost=11 score=0.0000 superseded_by=sem_8597b8cbfb271270
 ```
 
-Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain`, `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command accepts `--json` for scripting and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
+Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain`, `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
 
 ---
 
-## Built-in MCP Server (`stdio`)
+## Engineering Documentation
 
-Mount `episodag` directly into **Claude Code**, **Cursor**, or **Codex** with zero external MCP SDK dependencies:
-
-```json
-{
-  "mcpServers": {
-    "episodag": {
-      "command": "episodag",
-      "args": ["serve-mcp", "--db", "/path/to/episodag.db"]
-    }
-  }
-}
-```
-
-Or without global installation:
-
-```json
-{
-  "mcpServers": {
-    "episodag": {
-      "command": "python3",
-      "args": ["-m", "episodag", "serve-mcp", "--db", "/path/to/episodag.db"],
-      "env": {
-        "PYTHONPATH": "/path/to/episodag/src"
-      }
-    }
-  }
-}
-```
-
-### Exposed MCP Tools
-
-| Tool | Purpose |
+| Document | Focus |
 | --- | --- |
-| `memory_ingest` | Store a working, episodic, or bi-temporal semantic node with optional causal links & auto-supersession |
-| `memory_link` | Add a typed edge (`caused_by`, `supports`, `contradicts`, `supersedes`, `derived_from`) with cycle enforcement |
-| `memory_compile` | Deterministically compile a token-bounded context bundle + `ProvenanceReceipt` |
-| `memory_explain` | Trace minimal causal chain, supporting/contradicting evidence, and supersession history |
-| `memory_branch` | Execute `list`, `fork`, `checkout`, `snapshot`, `list_snapshots`, `rollback`, `merge`, or `delete` |
-| `memory_diff` | Diff two branches including semantic contradiction & cycle conflict preview |
-| `memory_stats` | Inspect schema version, branch count, layer distribution, edge counts, and DB size |
+| [Architecture Overview](./docs/architecture.md) | Storage schema, 4-layer model, multiplicative scoring, knapsack compiler, branching, and MCP bridge |
+| [ADR 001: Why SQLite](./docs/design-decisions/001-why-sqlite.md) | Single-file SQLite WAL + FTS5 vs. PostgreSQL, Neo4j, and vector databases |
+| [ADR 002: Why a Causal DAG](./docs/design-decisions/002-why-causal-dag.md) | Cycle-enforced provenance edges, `explain()`, causal dependency pulling, and safe GC |
+| [ADR 003: Token Budget Strategy](./docs/design-decisions/003-token-budget-strategy.md) | 0/1 knapsack DP, pluggable tokenizers, audit of `v0.4.2` content-only counting, and `v0.5.0` exact rendered budgets |
+| [ADR 004: Memory Supersession](./docs/design-decisions/004-memory-supersession.md) | Bi-temporal belief revision, non-destructive history, preference drift, and scoped exceptions |
+| [Known Limitations & Non-Goals](./docs/limitations.md) | Candid catalog of current `v0.4.2` blind spots, scaling boundaries, and what we intentionally will not build |
+| [Roadmap (`v0.5.0` → `v1.0.0`)](./docs/roadmap.md) | Version milestones from strict token budgets & evals through cross-agent handoff and local dashboard |
+| [Benchmarks & Evaluation Plan](./docs/benchmarks/README.md) | Reproducible 10k-node systems benchmark + `v0.5.0` retrieval/temporal accuracy evaluation plan |
+| [Case Study: Claude Code → Codex Handoff](./docs/case-studies/claude-code-to-codex-handoff.md) | Practical cross-model continuity walkthrough (today on `v0.4.2` and target `v0.6.0` UX) |
+
+---
+
+## Roadmap Snapshot
+
+| Version | Focus |
+| --- | --- |
+| **`v0.5.0`** | Strict post-render token budget enforcement, CJK lexical indexing, query-level `explain`, and reproducible memory quality benchmarks (`Recall@K`, temporal & contradiction accuracy) |
+| **`v0.6.0`** | First-class cross-agent handoff (`checkpoint`, `handoff`, `resume`) and streamlined MCP tools (`remember`, `recall`, `forget`, `history`) |
+| **`v0.7.0`** | 4-level scope isolation (`global`, `workspace`, `project`, `session`), source-trust provenance (`explicit` vs. `inferred` vs. `external`), and optional auto-extraction |
+| **`v0.8.0`** | Local web UI (`episodag dashboard`) with interactive Knowledge Graph, Timeline, Branch diff, Playground, and Conflict resolver |
+| **`v0.9.0`** | Export/import, migration, snapshot backup, and portable local-first sync |
+| **`v1.0.0`** | Stable Python/CLI/MCP APIs, adapter plugin ecosystem, and GA release |
+
+Full details and explicit non-goals live in [docs/roadmap.md](./docs/roadmap.md).
 
 ---
 
 ## Benchmarks (10,000 Nodes + 5,000 Causal Edges)
 
-Reproducible on-disk SQLite WAL + FTS5 benchmark (`PYTHONPATH=src python3 benchmarks/bench_compile.py`, Python 3.13.5, SQLite 3.46.1, seed `42`, `max_tokens=512`, 100 timed queries):
+Reproducible on-disk SQLite WAL + FTS5 systems benchmark (`PYTHONPATH=src python3 benchmarks/bench_compile.py`, Python 3.13.5, SQLite 3.46.1, seed `42`, `max_tokens=512`, 100 timed queries):
 
 | Metric | Measured Result |
 | --- | --- |
@@ -250,14 +302,16 @@ Reproducible on-disk SQLite WAL + FTS5 benchmark (`PYTHONPATH=src python3 benchm
 | `compile()` latency — `knapsack` (p50 / p95 / p99) | **28.54 ms** / **34.91 ms** / **42.73 ms** |
 | `compile()` latency — `greedy` (p50 / p95 / p99) | **26.02 ms** / **31.92 ms** / **37.56 ms** |
 | Determinism verification (`determinism_hash` repeat match) | **100 / 100 identical** |
-| Token ceiling invariant (`used_tokens <= 512`) | **100 / 100 passed** |
+| Content-token ceiling invariant (`used_tokens <= 512`) | **100 / 100 passed** |
+
+Retrieval-quality benchmarks (`Recall@K`, `Precision@K`, `Temporal Accuracy`, `Contradiction Accuracy`, baseline comparisons) are specified in [docs/benchmarks/README.md](./docs/benchmarks/README.md) and scheduled for `v0.5.0`.
 
 ---
 
 ## Examples & Tests
 
 ```bash
-# Run all 20 unit, invariant, branching, CLI, and real subprocess MCP tests
+# Run all 20 unit, invariant, branching, CLI, and live subprocess MCP tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 # Run all 4 end-to-end Python examples
@@ -271,7 +325,7 @@ python3 examples/04_custom_embedder_hook.py
 
 ## Pluggable `Tokenizer` & `Embedder` Protocols
 
-`episodag` ships with a fast zero-dependency subword tokenizer (`DefaultTokenizer`) and hybrid BM25 + TF-IDF scorer, while exposing minimal PEP 544 protocols for custom implementations:
+`episodag` keeps its core 100% pure Python stdlib (`DefaultTokenizer` + hybrid BM25/TF-IDF), while exposing minimal PEP 544 protocols so you can plug in exact model tokenizers (such as `tiktoken`) or local/remote embedding models as optional adapters:
 
 ```python
 from collections.abc import Sequence
@@ -300,7 +354,7 @@ mem = Episodag("memory.db", tokenizer=CustomTokenizer(), embedder=CustomEmbedder
 | **Value & Web3** | [`txward`](https://github.com/luoyeETH/txward) | Deterministic x402 payment, EVM calldata & ERC-8004 policy firewall |
 | **Tool Contracts** | [`mcp-ratchet`](https://github.com/luoyeETH/mcp-ratchet) | Zero-LLM CI contract lockfile, rug-pull scanner & context-tax gate for MCP servers |
 | **Inference & Streaming** | [`routevcr`](https://github.com/luoyeETH/routevcr) | Single-binary Go multi-model router, budget breaker & deterministic SSE VCR proxy |
-| **State & Context** | [`episodag`](https://github.com/luoyeETH/episodag) | Deterministic SQLite causal-episodic memory & token-budget context compiler (+ MCP server) |
+| **State & Context** | [`episodag`](https://github.com/luoyeETH/episodag) | Local-first SQLite causal-episodic memory, deterministic context compiler & MCP server |
 | **Eval & Observability** | [`trajgauge`](https://github.com/luoyeETH/trajgauge) | Deterministic agent trajectory evaluator, structural divergence differ & CI profiler |
 
 ---
