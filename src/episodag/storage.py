@@ -14,6 +14,7 @@ from typing import Any
 from episodag.models import (
     BranchError,
     CausalEdge,
+    Checkpoint,
     EdgeType,
     MemoryLayer,
     MemoryNode,
@@ -23,7 +24,7 @@ from episodag.models import (
     now_utc,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _FTS_ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
@@ -142,6 +143,31 @@ def _row_to_edge(row: sqlite3.Row) -> CausalEdge:
     )
 
 
+def _row_to_checkpoint(row: sqlite3.Row) -> Checkpoint:
+    def _load_list(col: str) -> tuple[str, ...]:
+        raw = json.loads(row[col]) if row[col] else []
+        return tuple(str(x) for x in raw)
+
+    meta_raw = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+    return Checkpoint(
+        checkpoint_id=str(row["checkpoint_id"]),
+        branch=str(row["branch"]),
+        project=str(row["project"]),
+        agent=str(row["agent"]),
+        goal=str(row["goal"]),
+        completed_tasks=_load_list("completed_tasks_json"),
+        pending_tasks=_load_list("pending_tasks_json"),
+        known_issues=_load_list("known_issues_json"),
+        failed_attempts=_load_list("failed_attempts_json"),
+        relevant_files=_load_list("relevant_files_json"),
+        next_steps=_load_list("next_steps_json"),
+        summary=str(row["summary"]),
+        node_id=str(row["node_id"]) if row["node_id"] is not None else None,
+        created_at=float(row["created_at"]),
+        metadata=meta_raw,
+    )
+
+
 class Storage:
     """Local-first SQLite WAL + FTS5 persistence layer for episodag."""
 
@@ -232,6 +258,8 @@ class Storage:
             self._apply_migration_v2()
         if current < 3:
             self._apply_migration_v3()
+        if current < 4:
+            self._apply_migration_v4()
 
     def _apply_migration_v1(self) -> None:
         ddl_statements = [
@@ -545,6 +573,65 @@ class Storage:
                 (now,),
             )
 
+    def _apply_migration_v4(self) -> None:
+        ddl_statements = [
+            """
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                branch TEXT NOT NULL REFERENCES branches(name) ON DELETE CASCADE,
+                checkpoint_id TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT '',
+                goal TEXT NOT NULL DEFAULT '',
+                completed_tasks_json TEXT NOT NULL DEFAULT '[]',
+                pending_tasks_json TEXT NOT NULL DEFAULT '[]',
+                known_issues_json TEXT NOT NULL DEFAULT '[]',
+                failed_attempts_json TEXT NOT NULL DEFAULT '[]',
+                relevant_files_json TEXT NOT NULL DEFAULT '[]',
+                next_steps_json TEXT NOT NULL DEFAULT '[]',
+                summary TEXT NOT NULL DEFAULT '',
+                node_id TEXT,
+                created_at REAL NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (branch, checkpoint_id)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_checkpoints_branch_project_created
+            ON checkpoints(branch, project, created_at DESC, checkpoint_id ASC)
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS snapshot_checkpoints (
+                snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                checkpoint_id TEXT NOT NULL,
+                project TEXT NOT NULL DEFAULT '',
+                agent TEXT NOT NULL DEFAULT '',
+                goal TEXT NOT NULL DEFAULT '',
+                completed_tasks_json TEXT NOT NULL DEFAULT '[]',
+                pending_tasks_json TEXT NOT NULL DEFAULT '[]',
+                known_issues_json TEXT NOT NULL DEFAULT '[]',
+                failed_attempts_json TEXT NOT NULL DEFAULT '[]',
+                relevant_files_json TEXT NOT NULL DEFAULT '[]',
+                next_steps_json TEXT NOT NULL DEFAULT '[]',
+                summary TEXT NOT NULL DEFAULT '',
+                node_id TEXT,
+                created_at REAL NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                PRIMARY KEY (snapshot_id, checkpoint_id)
+            )
+            """,
+        ]
+        with self.transaction():
+            for stmt in ddl_statements:
+                self._conn.execute(stmt)
+            now = now_utc()
+            self._conn.execute(
+                """
+                INSERT INTO schema_migrations(version, applied_at, description)
+                VALUES (4, ?, 'Cross-agent working-state checkpoints and snapshot checkpoint history')
+                """,
+                (now,),
+            )
+
     def get_kv(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row is not None else default
@@ -749,6 +836,25 @@ class Storage:
                 WHERE branch = ? AND node_id = ?
                 """,
                 (valid_to, superseded_by, branch, node_id),
+            )
+            if cur.rowcount == 0:
+                raise NodeNotFoundError(f"Node {node_id!r} not found on branch {branch!r}")
+
+    def update_node_metadata(
+        self,
+        node_id: str,
+        branch: str,
+        metadata: dict[str, Any],
+    ) -> None:
+        meta_json = json.dumps(metadata, sort_keys=True, ensure_ascii=True)
+        with self.transaction():
+            cur = self._conn.execute(
+                """
+                UPDATE nodes
+                SET metadata_json = ?
+                WHERE branch = ? AND node_id = ?
+                """,
+                (meta_json, branch, node_id),
             )
             if cur.rowcount == 0:
                 raise NodeNotFoundError(f"Node {node_id!r} not found on branch {branch!r}")
@@ -1168,6 +1274,108 @@ class Storage:
                 (branch, node_id, model, payload),
             )
 
+    def insert_checkpoint(self, checkpoint: Checkpoint) -> Checkpoint:
+        """Persist a branch-scoped working-state checkpoint."""
+        self.ensure_branch_exists(checkpoint.branch)
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO checkpoints(
+                    branch, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(branch, checkpoint_id) DO UPDATE SET
+                    project = excluded.project,
+                    agent = excluded.agent,
+                    goal = excluded.goal,
+                    completed_tasks_json = excluded.completed_tasks_json,
+                    pending_tasks_json = excluded.pending_tasks_json,
+                    known_issues_json = excluded.known_issues_json,
+                    failed_attempts_json = excluded.failed_attempts_json,
+                    relevant_files_json = excluded.relevant_files_json,
+                    next_steps_json = excluded.next_steps_json,
+                    summary = excluded.summary,
+                    node_id = excluded.node_id,
+                    created_at = excluded.created_at,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    checkpoint.branch,
+                    checkpoint.checkpoint_id,
+                    checkpoint.project,
+                    checkpoint.agent,
+                    checkpoint.goal,
+                    json.dumps(list(checkpoint.completed_tasks), ensure_ascii=True),
+                    json.dumps(list(checkpoint.pending_tasks), ensure_ascii=True),
+                    json.dumps(list(checkpoint.known_issues), ensure_ascii=True),
+                    json.dumps(list(checkpoint.failed_attempts), ensure_ascii=True),
+                    json.dumps(list(checkpoint.relevant_files), ensure_ascii=True),
+                    json.dumps(list(checkpoint.next_steps), ensure_ascii=True),
+                    checkpoint.summary,
+                    checkpoint.node_id,
+                    checkpoint.created_at,
+                    json.dumps(checkpoint.metadata, sort_keys=True, ensure_ascii=True),
+                ),
+            )
+        return checkpoint
+
+    def get_checkpoint(self, checkpoint_id: str, branch: str = "main") -> Checkpoint | None:
+        self.ensure_branch_exists(branch)
+        row = self._conn.execute(
+            "SELECT * FROM checkpoints WHERE branch = ? AND checkpoint_id = ?",
+            (branch, checkpoint_id),
+        ).fetchone()
+        return _row_to_checkpoint(row) if row is not None else None
+
+    def get_latest_checkpoint(
+        self,
+        branch: str = "main",
+        *,
+        project: str | None = None,
+        as_of: float | None = None,
+    ) -> Checkpoint | None:
+        self.ensure_branch_exists(branch)
+        clauses = ["branch = ?"]
+        params: list[Any] = [branch]
+        if project is not None and project.strip():
+            clauses.append("LOWER(project) = LOWER(?)")
+            params.append(project.strip())
+        if as_of is not None:
+            clauses.append("created_at <= ?")
+            params.append(as_of)
+        sql = (
+            f"SELECT * FROM checkpoints WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1"
+        )
+        row = self._conn.execute(sql, params).fetchone()
+        return _row_to_checkpoint(row) if row is not None else None
+
+    def list_checkpoints(
+        self,
+        branch: str = "main",
+        *,
+        project: str | None = None,
+        limit: int | None = None,
+    ) -> list[Checkpoint]:
+        self.ensure_branch_exists(branch)
+        clauses = ["branch = ?"]
+        params: list[Any] = [branch]
+        if project is not None and project.strip():
+            clauses.append("LOWER(project) = LOWER(?)")
+            params.append(project.strip())
+        sql = (
+            f"SELECT * FROM checkpoints WHERE {' AND '.join(clauses)} "
+            "ORDER BY created_at DESC, checkpoint_id DESC"
+        )
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_row_to_checkpoint(r) for r in rows]
+
     def optimize(self, vacuum: bool = False) -> bool:
         """Run SQLite query-planner optimization and optional VACUUM."""
         self._conn.execute("PRAGMA optimize")
@@ -1187,6 +1395,12 @@ class Storage:
         )
         snapshot_count = int(
             self._conn.execute("SELECT COUNT(*) AS c FROM snapshots").fetchone()["c"]
+        )
+        checkpoint_count = int(
+            self._conn.execute(
+                "SELECT COUNT(*) AS c FROM checkpoints WHERE branch = ?",
+                (target_branch,),
+            ).fetchone()["c"]
         )
         node_row = self._conn.execute(
             """
@@ -1238,4 +1452,5 @@ class Storage:
             nodes_by_layer=nodes_by_layer,
             edges_by_type=edges_by_type,
             db_size_bytes=db_size,
+            checkpoint_count=checkpoint_count,
         )

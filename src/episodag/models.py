@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from episodag.tokenizers import (
     BudgetMode,
@@ -57,6 +57,7 @@ class EvictionReason(str, Enum):
     BRANCH_EXCLUDED = "branch_excluded"
     NOT_YET_VALID = "not_yet_valid"
     LAYER_EXCLUDED = "layer_excluded"
+    SCOPE_EXCLUDED = "scope_excluded"
 
 
 class MergeStrategy(str, Enum):
@@ -224,6 +225,93 @@ def compute_edge_id(source_id: str, target_id: str, edge_type: EdgeType | str) -
     et = edge_type.value if isinstance(edge_type, EdgeType) else str(edge_type)
     payload = f"{source_id}|{et}|{target_id}".encode("utf-8")
     return f"edg_{hashlib.sha256(payload).hexdigest()[:16]}"
+
+
+def compute_checkpoint_id(
+    *,
+    branch: str,
+    project: str,
+    goal: str,
+    created_at: float,
+    agent: str = "",
+    summary: str = "",
+    salt: str = "",
+) -> str:
+    """Compute a deterministic identifier for a working-state checkpoint."""
+    payload = canonical_json(
+        {
+            "branch": branch.strip(),
+            "project": project.strip().lower(),
+            "goal": goal.strip(),
+            "agent": agent.strip().lower(),
+            "summary": summary.strip(),
+            "created_at": round(created_at, 6),
+            "salt": salt,
+        }
+    )
+    return f"chk_{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]}"
+
+
+HandoffFormat = Literal["yaml", "markdown"]
+ForgetMode = Literal["soft", "hard"]
+HistoryStatus = Literal["active", "superseded", "forgotten", "not_yet_valid", "expired"]
+
+
+def _yaml_quote(value: str) -> str:
+    """Serialize any string as a valid YAML 1.2 double-quoted scalar without third-party deps."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def extract_node_project(node: MemoryNode) -> str:
+    """Return the explicit project identifier assigned to ``node``, or ``""`` if unscoped."""
+    meta_proj = node.metadata.get("project")
+    if isinstance(meta_proj, str) and meta_proj.strip():
+        return meta_proj.strip()
+    for tag in node.tags:
+        low = tag.strip().lower()
+        if low.startswith("project:"):
+            candidate = tag.strip().split(":", 1)[1].strip()
+            if candidate:
+                return candidate
+    return ""
+
+
+def node_belongs_to_project(node: MemoryNode, project: str) -> bool:
+    """Return True if ``node`` explicitly targets ``project`` via metadata, tags, or subject."""
+    target = project.strip().lower()
+    if not target:
+        return True
+    explicit = extract_node_project(node).lower()
+    if explicit:
+        return explicit == target
+    for tag in node.tags:
+        if tag.strip().lower() == target:
+            return True
+    subj = node.subject.strip().lower()
+    if (
+        subj == target
+        or subj.startswith(f"{target}.")
+        or subj == f"project.{target}"
+        or subj.startswith(f"project.{target}.")
+    ):
+        return True
+    return False
+
+
+def node_allowed_for_project(node: MemoryNode, project: str | None) -> tuple[bool, str]:
+    """Return ``(allowed, reason)`` checking whether ``node`` is visible within ``project``."""
+    if project is None or not project.strip():
+        return (True, "")
+    target = project.strip().lower()
+    explicit = extract_node_project(node).lower()
+    if explicit and explicit != target:
+        return (False, f"node belongs to project '{explicit}' (requested '{target}')")
+    subj = node.subject.strip().lower()
+    if subj.startswith("project."):
+        parts = subj.split(".")
+        if len(parts) >= 2 and parts[1] and parts[1] != target:
+            return (False, f"subject belongs to project '{parts[1]}' (requested '{target}')")
+    return (True, "")
 
 
 @dataclass(frozen=True)
@@ -826,6 +914,7 @@ class StoreStats:
     nodes_by_layer: dict[str, int]
     edges_by_type: dict[str, int]
     db_size_bytes: int
+    checkpoint_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -834,6 +923,7 @@ class StoreStats:
             "current_branch": self.current_branch,
             "branch_count": self.branch_count,
             "snapshot_count": self.snapshot_count,
+            "checkpoint_count": self.checkpoint_count,
             "total_nodes": self.total_nodes,
             "active_nodes": self.active_nodes,
             "superseded_nodes": self.superseded_nodes,
@@ -842,4 +932,381 @@ class StoreStats:
             "nodes_by_layer": dict(self.nodes_by_layer),
             "edges_by_type": dict(self.edges_by_type),
             "db_size_bytes": self.db_size_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """Structured working-state snapshot for cross-agent session continuity."""
+
+    checkpoint_id: str
+    branch: str = "main"
+    project: str = ""
+    agent: str = ""
+    goal: str = ""
+    completed_tasks: tuple[str, ...] = ()
+    pending_tasks: tuple[str, ...] = ()
+    known_issues: tuple[str, ...] = ()
+    failed_attempts: tuple[str, ...] = ()
+    relevant_files: tuple[str, ...] = ()
+    next_steps: tuple[str, ...] = ()
+    summary: str = ""
+    node_id: str | None = None
+    created_at: float = 0.0
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "checkpoint_id": self.checkpoint_id,
+            "branch": self.branch,
+            "project": self.project,
+            "agent": self.agent,
+            "goal": self.goal,
+            "completed_tasks": list(self.completed_tasks),
+            "pending_tasks": list(self.pending_tasks),
+            "known_issues": list(self.known_issues),
+            "failed_attempts": list(self.failed_attempts),
+            "relevant_files": list(self.relevant_files),
+            "next_steps": list(self.next_steps),
+            "summary": self.summary,
+            "node_id": self.node_id,
+            "created_at": self.created_at,
+            "created_at_iso": format_timestamp(self.created_at),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class HandoffDecision:
+    """An active project architecture decision enriched with its causal rationale."""
+
+    node_id: str
+    content: str
+    subject: str = ""
+    predicate: str = ""
+    value: str = ""
+    rationales: tuple[str, ...] = ()
+    supersedes: tuple[str, ...] = ()
+
+    def format_line(self) -> str:
+        """Render a concise single-line summary including causal rationale and superseded plan."""
+        parts: list[str] = [self.content]
+        annotations: list[str] = []
+        if self.supersedes:
+            annotations.append(f"supersedes: {'; '.join(self.supersedes)}")
+        if self.rationales:
+            annotations.append(f"derived_from: {'; '.join(self.rationales)}")
+        if annotations:
+            parts.append(f"({' | '.join(annotations)})")
+        return " ".join(parts)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "content": self.content,
+            "subject": self.subject,
+            "predicate": self.predicate,
+            "value": self.value,
+            "rationales": list(self.rationales),
+            "supersedes": list(self.supersedes),
+            "summary": self.format_line(),
+        }
+
+
+@dataclass(frozen=True)
+class HandoffPacket:
+    """Deterministic, token-bounded cross-agent handoff dossier."""
+
+    project: str
+    branch: str
+    checkpoint_id: str | None
+    from_agent: str
+    to_agent: str
+    generated_at: float
+    current_goal: str
+    completed_tasks: tuple[str, ...]
+    pending_tasks: tuple[str, ...]
+    architecture_decisions: tuple[HandoffDecision, ...]
+    known_issues: tuple[str, ...]
+    failed_attempts: tuple[str, ...]
+    relevant_files: tuple[str, ...]
+    next_steps: tuple[str, ...]
+    durable_preferences: tuple[str, ...]
+    max_tokens: int
+    used_tokens: int
+    budget_mode: BudgetMode
+    tokenizer_name: str
+    tokenizer_mode: TokenizerMode
+    output_format: HandoffFormat
+    truncated_sections: tuple[str, ...]
+    determinism_hash: str
+    text: str
+
+    def format_yaml(self) -> str:
+        """Render this handoff packet as deterministic YAML."""
+        lines: list[str] = [
+            f"project: {self.project or 'default'}",
+            f"branch: {self.branch}",
+            f"checkpoint_id: {self.checkpoint_id or 'none'}",
+        ]
+        if self.from_agent:
+            lines.append(f"from_agent: {self.from_agent}")
+        if self.to_agent:
+            lines.append(f"to_agent: {self.to_agent}")
+        lines.append(f"generated_at: {format_timestamp(self.generated_at) or ''}")
+        lines.append("")
+        lines.append(f"current_goal: {_yaml_quote(self.current_goal)}")
+
+        def _append_list(key: str, items: Sequence[str]) -> None:
+            if not items:
+                lines.append(f"{key}: []")
+                return
+            lines.append(f"{key}:")
+            for item in items:
+                lines.append(f"  - {_yaml_quote(item)}")
+
+        _append_list("completed_tasks", self.completed_tasks)
+        _append_list("pending_tasks", self.pending_tasks)
+        _append_list(
+            "architecture_decisions",
+            [d.format_line() for d in self.architecture_decisions],
+        )
+        _append_list("known_issues", self.known_issues)
+        _append_list("failed_attempts", self.failed_attempts)
+        _append_list("relevant_files", self.relevant_files)
+        _append_list("next_steps", self.next_steps)
+        if self.durable_preferences:
+            _append_list("durable_preferences", self.durable_preferences)
+        return "\n".join(lines)
+
+    def format_markdown(self) -> str:
+        """Render this handoff packet as deterministic Markdown."""
+        title_proj = self.project or "default"
+        lines: list[str] = [
+            f"# Handoff Packet: {title_proj}",
+            "",
+            f"- **Branch:** `{self.branch}`",
+            f"- **Checkpoint:** `{self.checkpoint_id or 'none'}`",
+        ]
+        if self.from_agent or self.to_agent:
+            route = f"{self.from_agent or 'agent'} -> {self.to_agent or 'next-agent'}"
+            lines.append(f"- **Handoff:** {route}")
+        lines.append(f"- **Generated At:** `{format_timestamp(self.generated_at) or ''}`")
+        lines.append("")
+        lines.append("## Current Goal")
+        lines.append(self.current_goal or "(none recorded)")
+
+        def _append_section(title: str, items: Sequence[str]) -> None:
+            lines.append("")
+            lines.append(f"## {title}")
+            if not items:
+                lines.append("- (none)")
+                return
+            for item in items:
+                lines.append(f"- {item}")
+
+        _append_section("Completed Tasks", self.completed_tasks)
+        _append_section("Pending Tasks", self.pending_tasks)
+        _append_section(
+            "Architecture Decisions",
+            [d.format_line() for d in self.architecture_decisions],
+        )
+        _append_section("Known Issues", self.known_issues)
+        _append_section("Failed Attempts", self.failed_attempts)
+        _append_section("Relevant Files", self.relevant_files)
+        _append_section("Next Steps", self.next_steps)
+        if self.durable_preferences:
+            _append_section("Durable Preferences", self.durable_preferences)
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project": self.project,
+            "branch": self.branch,
+            "checkpoint_id": self.checkpoint_id,
+            "from_agent": self.from_agent,
+            "to_agent": self.to_agent,
+            "generated_at": self.generated_at,
+            "generated_at_iso": format_timestamp(self.generated_at),
+            "current_goal": self.current_goal,
+            "completed_tasks": list(self.completed_tasks),
+            "pending_tasks": list(self.pending_tasks),
+            "architecture_decisions": [d.to_dict() for d in self.architecture_decisions],
+            "known_issues": list(self.known_issues),
+            "failed_attempts": list(self.failed_attempts),
+            "relevant_files": list(self.relevant_files),
+            "next_steps": list(self.next_steps),
+            "durable_preferences": list(self.durable_preferences),
+            "max_tokens": self.max_tokens,
+            "used_tokens": self.used_tokens,
+            "budget_mode": self.budget_mode,
+            "tokenizer_name": self.tokenizer_name,
+            "tokenizer_mode": self.tokenizer_mode,
+            "format": self.output_format,
+            "truncated_sections": list(self.truncated_sections),
+            "determinism_hash": self.determinism_hash,
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True)
+class ResumePacket:
+    """Combined continuity bundle restoring latest checkpoint + compiled durable context."""
+
+    project: str
+    branch: str
+    agent: str
+    as_of: float
+    checkpoint: Checkpoint | None
+    handoff: HandoffPacket
+    context_bundle: ContextBundle
+    max_tokens: int
+    used_tokens: int
+    budget_mode: BudgetMode
+    tokenizer_name: str
+    tokenizer_mode: TokenizerMode
+    determinism_hash: str
+    text: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "project": self.project,
+            "branch": self.branch,
+            "agent": self.agent,
+            "as_of": self.as_of,
+            "as_of_iso": format_timestamp(self.as_of),
+            "checkpoint": self.checkpoint.to_dict() if self.checkpoint is not None else None,
+            "handoff": self.handoff.to_dict(),
+            "context_bundle": self.context_bundle.to_dict(),
+            "max_tokens": self.max_tokens,
+            "used_tokens": self.used_tokens,
+            "budget_mode": self.budget_mode,
+            "tokenizer_name": self.tokenizer_name,
+            "tokenizer_mode": self.tokenizer_mode,
+            "determinism_hash": self.determinism_hash,
+            "text": self.text,
+        }
+
+
+@dataclass(frozen=True)
+class ForgetResult:
+    """Audit outcome of soft-closing or hard-pruning targeted memory node(s)."""
+
+    branch: str
+    mode: ForgetMode
+    affected_nodes: tuple[str, ...]
+    deleted_edges: int
+    preserved_nodes: tuple[str, ...]
+    reason: str
+    at_time: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "branch": self.branch,
+            "mode": self.mode,
+            "affected_count": len(self.affected_nodes),
+            "affected_nodes": list(self.affected_nodes),
+            "deleted_edges": self.deleted_edges,
+            "preserved_nodes": list(self.preserved_nodes),
+            "reason": self.reason,
+            "at_time": self.at_time,
+            "at_time_iso": format_timestamp(self.at_time),
+        }
+
+
+@dataclass(frozen=True)
+class HistoryEntry:
+    """One chronological step in a subject's bi-temporal belief evolution."""
+
+    node: MemoryNode
+    status: HistoryStatus
+    supersedes: tuple[str, ...] = ()
+    superseded_by: str | None = None
+    derived_from: tuple[str, ...] = ()
+    caused_by: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node.node_id,
+            "layer": self.node.layer.value,
+            "content": self.node.content,
+            "subject": self.node.subject,
+            "predicate": self.node.predicate,
+            "value": self.node.value,
+            "status": self.status,
+            "confidence": self.node.confidence,
+            "pinned": self.node.pinned,
+            "valid_from": self.node.valid_from,
+            "valid_from_iso": format_timestamp(self.node.valid_from),
+            "valid_to": self.node.valid_to,
+            "valid_to_iso": format_timestamp(self.node.valid_to),
+            "recorded_at": self.node.recorded_at,
+            "recorded_at_iso": format_timestamp(self.node.recorded_at),
+            "supersedes": list(self.supersedes),
+            "superseded_by": self.superseded_by,
+            "derived_from": list(self.derived_from),
+            "caused_by": list(self.caused_by),
+            "tags": list(self.node.tags),
+            "metadata": dict(self.node.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class SubjectHistory:
+    """Bi-temporal belief evolution and supersession timeline for a subject."""
+
+    subject: str
+    predicate: str | None
+    branch: str
+    as_of: float
+    active_node_ids: tuple[str, ...]
+    entries: tuple[HistoryEntry, ...]
+
+    def format_text(self) -> str:
+        """Render a readable chronological belief timeline."""
+        header = f"history: {self.subject}"
+        if self.predicate:
+            header += f" (predicate={self.predicate})"
+        lines = [
+            header,
+            f"branch: {self.branch}",
+            f"as_of: {format_timestamp(self.as_of) or ''}",
+            f"active: {', '.join(self.active_node_ids) if self.active_node_ids else '(none)'}",
+            "",
+            "timeline:",
+        ]
+        if not self.entries:
+            lines.append("  (no entries)")
+            return "\n".join(lines)
+        for idx, entry in enumerate(self.entries, start=1):
+            vf = format_timestamp(entry.node.valid_from) or ""
+            vt = format_timestamp(entry.node.valid_to) or "open"
+            triple = ""
+            if entry.node.predicate or entry.node.value:
+                triple = f" ({entry.node.subject} {entry.node.predicate} {entry.node.value})".strip()
+                triple = f" {triple}"
+            lines.append(
+                f"  {idx}. [{entry.status.upper()}] {entry.node.node_id} [{vf} -> {vt}]{triple}"
+            )
+            lines.append(f"     {entry.node.content}")
+            if entry.supersedes:
+                lines.append(f"     supersedes: {', '.join(entry.supersedes)}")
+            if entry.superseded_by:
+                lines.append(f"     superseded_by: {entry.superseded_by}")
+            if entry.derived_from:
+                lines.append(f"     derived_from: {', '.join(entry.derived_from)}")
+            if entry.caused_by:
+                lines.append(f"     caused_by: {', '.join(entry.caused_by)}")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "subject": self.subject,
+            "predicate": self.predicate,
+            "branch": self.branch,
+            "as_of": self.as_of,
+            "as_of_iso": format_timestamp(self.as_of),
+            "active_node_ids": list(self.active_node_ids),
+            "entry_count": len(self.entries),
+            "entries": [e.to_dict() for e in self.entries],
         }

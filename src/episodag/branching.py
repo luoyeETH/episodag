@@ -180,6 +180,24 @@ class BranchManager:
                 """,
                 (target_name, base),
             )
+            conn.execute(
+                """
+                INSERT INTO checkpoints(
+                    branch, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                )
+                SELECT
+                    ?, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                FROM checkpoints
+                WHERE branch = ?
+                """,
+                (target_name, base),
+            )
         return self.get_branch(target_name)
 
     def checkout(self, branch_name: str) -> BranchInfo:
@@ -277,6 +295,24 @@ class BranchManager:
                 """,
                 (snapshot_id, target),
             )
+            conn.execute(
+                """
+                INSERT INTO snapshot_checkpoints(
+                    snapshot_id, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                )
+                SELECT
+                    ?, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                FROM checkpoints
+                WHERE branch = ?
+                """,
+                (snapshot_id, target),
+            )
 
         return SnapshotInfo(
             snapshot_id=snapshot_id,
@@ -355,6 +391,7 @@ class BranchManager:
                 )
             conn.execute("DELETE FROM edges WHERE branch = ?", (target_branch,))
             conn.execute("DELETE FROM nodes WHERE branch = ?", (target_branch,))
+            conn.execute("DELETE FROM checkpoints WHERE branch = ?", (target_branch,))
             conn.execute(
                 """
                 INSERT INTO nodes(
@@ -381,6 +418,24 @@ class BranchManager:
                     ?, edge_id, source_id, target_id, edge_type,
                     weight, recorded_at, metadata_json
                 FROM snapshot_edges
+                WHERE snapshot_id = ?
+                """,
+                (target_branch, snapshot_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO checkpoints(
+                    branch, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                )
+                SELECT
+                    ?, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                FROM snapshot_checkpoints
                 WHERE snapshot_id = ?
                 """,
                 (target_branch, snapshot_id),
@@ -651,6 +706,26 @@ class BranchManager:
                     )
                     superseded_ids.append(source_nid)
                     merged_edges_count += 2
+
+            # 4. Copy non-conflicting checkpoints from source branch into target branch.
+            self._storage.conn.execute(
+                """
+                INSERT OR IGNORE INTO checkpoints(
+                    branch, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                )
+                SELECT
+                    ?, checkpoint_id, project, agent, goal,
+                    completed_tasks_json, pending_tasks_json, known_issues_json,
+                    failed_attempts_json, relevant_files_json, next_steps_json,
+                    summary, node_id, created_at, metadata_json
+                FROM checkpoints
+                WHERE branch = ?
+                """,
+                (target_branch, source),
+            )
 
         return MergeResult(
             source=source,
