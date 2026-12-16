@@ -10,24 +10,31 @@ from typing import Any
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
 from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph
+from episodag.handoff import HandoffEngine
 from episodag.models import (
     BranchDiff,
     BranchInfo,
     BudgetMode,
     CausalEdge,
+    Checkpoint,
     ContextBundle,
     DefaultTokenizer,
     EdgeType,
     Embedder,
     Explanation,
+    ForgetResult,
     GCReport,
+    HandoffFormat,
+    HandoffPacket,
     MemoryLayer,
     MemoryNode,
     MergeResult,
     MergeStrategy,
     QueryExplanation,
+    ResumePacket,
     SnapshotInfo,
     StoreStats,
+    SubjectHistory,
     Tokenizer,
     compute_content_hash,
     compute_node_id,
@@ -68,6 +75,13 @@ class Episodag:
             tokenizer=self.tokenizer,
         )
         self.branches = BranchManager(self.storage, self.graph)
+        self.handoffs = HandoffEngine(
+            self.storage,
+            self.graph,
+            self.compiler,
+            tokenizer=self.tokenizer,
+            ingest_fn=self.ingest,
+        )
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
@@ -402,6 +416,7 @@ class Episodag:
         *,
         max_tokens: int = 2048,
         branch: str | None = None,
+        project: str | None = None,
         as_of: TimestampInput = None,
         recorded_as_of: TimestampInput = None,
         include_causal_deps: bool = True,
@@ -418,6 +433,7 @@ class Episodag:
             query,
             max_tokens=max_tokens,
             branch=self._resolve_branch(branch),
+            project=project,
             as_of=parse_timestamp(as_of),
             recorded_as_of=parse_timestamp(recorded_as_of),
             include_causal_deps=include_causal_deps,
@@ -436,6 +452,7 @@ class Episodag:
         *,
         max_tokens: int = 2048,
         branch: str | None = None,
+        project: str | None = None,
         as_of: TimestampInput = None,
         recorded_as_of: TimestampInput = None,
         include_causal_deps: bool = True,
@@ -452,6 +469,7 @@ class Episodag:
             query,
             max_tokens=max_tokens,
             branch=self._resolve_branch(branch),
+            project=project,
             as_of=parse_timestamp(as_of),
             recorded_as_of=parse_timestamp(recorded_as_of),
             include_causal_deps=include_causal_deps,
@@ -462,6 +480,257 @@ class Episodag:
             budget_mode=budget_mode,
             audit_other_branches=audit_other_branches,
             scoring_config=scoring_config,
+        )
+
+    # ---- High-level v0.6.0 cross-agent workflow methods ----
+
+    def remember(
+        self,
+        content: str,
+        *,
+        project: str = "",
+        scope: str = "",
+        kind: str = "",
+        layer: MemoryLayer | str | None = None,
+        branch: str | None = None,
+        subject: str = "",
+        predicate: str = "",
+        value: str = "",
+        confidence: float = 1.0,
+        pinned: bool = False,
+        agent: str = "",
+        source: str = "",
+        files: Sequence[str] = (),
+        tags: Sequence[str] = (),
+        valid_from: TimestampInput = None,
+        valid_to: TimestampInput = None,
+        recorded_at: TimestampInput = None,
+        node_id: str | None = None,
+        caused_by: Sequence[str] = (),
+        derived_from: Sequence[str] = (),
+        supports: Sequence[str] = (),
+        auto_supersede: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> MemoryNode:
+        """Save a memory with ergonomic layer inference, project/scope routing, and provenance."""
+        return self.handoffs.remember(
+            content,
+            project=project,
+            scope=scope,
+            kind=kind,
+            layer=layer,
+            branch=self._resolve_branch(branch),
+            subject=subject,
+            predicate=predicate,
+            value=value,
+            confidence=confidence,
+            pinned=pinned,
+            agent=agent,
+            source=source,
+            files=files,
+            tags=tags,
+            valid_from=parse_timestamp(valid_from),
+            valid_to=parse_timestamp(valid_to),
+            recorded_at=parse_timestamp(recorded_at),
+            node_id=node_id,
+            caused_by=caused_by,
+            derived_from=derived_from,
+            supports=supports,
+            auto_supersede=auto_supersede,
+            metadata=metadata,
+        )
+
+    def recall(
+        self,
+        query: str,
+        *,
+        project: str | None = None,
+        max_tokens: int = 1024,
+        branch: str | None = None,
+        as_of: TimestampInput = None,
+        recorded_as_of: TimestampInput = None,
+        include_causal_deps: bool = True,
+        max_causal_depth: int = 2,
+        min_score: float = 0.0,
+        layers: Sequence[MemoryLayer | str] | None = None,
+        packing: PackingMode = "knapsack",
+        budget_mode: BudgetMode = "exact",
+        audit_other_branches: bool = True,
+        scoring_config: ScoringConfig | None = None,
+    ) -> ContextBundle:
+        """Retrieve and compile a deterministic token-bounded context bundle for a query."""
+        return self.handoffs.recall(
+            query,
+            project=project,
+            max_tokens=max_tokens,
+            branch=self._resolve_branch(branch),
+            as_of=parse_timestamp(as_of),
+            recorded_as_of=parse_timestamp(recorded_as_of),
+            include_causal_deps=include_causal_deps,
+            max_causal_depth=max_causal_depth,
+            min_score=min_score,
+            layers=layers,
+            packing=packing,
+            budget_mode=budget_mode,
+            audit_other_branches=audit_other_branches,
+            scoring_config=scoring_config,
+        )
+
+    def forget(
+        self,
+        node_id: str | None = None,
+        *,
+        subject: str | None = None,
+        predicate: str | None = None,
+        branch: str | None = None,
+        hard: bool = False,
+        force: bool = False,
+        reason: str = "",
+        as_of: TimestampInput = None,
+    ) -> ForgetResult:
+        """Soft-close (default) or hard-prune targeted memory node(s) safely."""
+        return self.handoffs.forget(
+            node_id,
+            subject=subject,
+            predicate=predicate,
+            branch=self._resolve_branch(branch),
+            hard=hard,
+            force=force,
+            reason=reason,
+            as_of=parse_timestamp(as_of),
+        )
+
+    def checkpoint(
+        self,
+        *,
+        project: str = "",
+        goal: str = "",
+        completed_tasks: Sequence[str] = (),
+        pending_tasks: Sequence[str] = (),
+        known_issues: Sequence[str] = (),
+        failed_attempts: Sequence[str] = (),
+        relevant_files: Sequence[str] = (),
+        next_steps: Sequence[str] = (),
+        summary: str = "",
+        agent: str = "",
+        branch: str | None = None,
+        created_at: TimestampInput = None,
+        checkpoint_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        record_node: bool = True,
+    ) -> Checkpoint:
+        """Snapshot current working goal, progress, open issues, and next steps."""
+        return self.handoffs.checkpoint(
+            project=project,
+            goal=goal,
+            completed_tasks=completed_tasks,
+            pending_tasks=pending_tasks,
+            known_issues=known_issues,
+            failed_attempts=failed_attempts,
+            relevant_files=relevant_files,
+            next_steps=next_steps,
+            summary=summary,
+            agent=agent,
+            branch=self._resolve_branch(branch),
+            created_at=parse_timestamp(created_at),
+            checkpoint_id=checkpoint_id,
+            metadata=metadata,
+            record_node=record_node,
+        )
+
+    def get_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        branch: str | None = None,
+    ) -> Checkpoint | None:
+        """Fetch a saved checkpoint by ID on ``branch``."""
+        return self.storage.get_checkpoint(checkpoint_id, branch=self._resolve_branch(branch))
+
+    def list_checkpoints(
+        self,
+        *,
+        project: str | None = None,
+        branch: str | None = None,
+        limit: int | None = None,
+    ) -> list[Checkpoint]:
+        """List saved working-state checkpoints on ``branch`` (most recent first)."""
+        return self.storage.list_checkpoints(
+            branch=self._resolve_branch(branch),
+            project=project,
+            limit=limit,
+        )
+
+    def handoff(
+        self,
+        *,
+        project: str = "",
+        branch: str | None = None,
+        from_agent: str = "",
+        to_agent: str = "",
+        checkpoint_id: str | None = None,
+        max_tokens: int = 1024,
+        as_of: TimestampInput = None,
+        budget_mode: BudgetMode = "exact",
+        output_format: HandoffFormat = "yaml",
+    ) -> HandoffPacket:
+        """Generate a deterministic, token-bounded cross-agent handoff dossier."""
+        return self.handoffs.handoff(
+            project=project,
+            branch=self._resolve_branch(branch),
+            from_agent=from_agent,
+            to_agent=to_agent,
+            checkpoint_id=checkpoint_id,
+            max_tokens=max_tokens,
+            as_of=parse_timestamp(as_of),
+            budget_mode=budget_mode,
+            output_format=output_format,
+        )
+
+    def resume(
+        self,
+        *,
+        project: str = "",
+        query: str = "",
+        branch: str | None = None,
+        agent: str = "",
+        checkpoint_id: str | None = None,
+        max_tokens: int = 1024,
+        as_of: TimestampInput = None,
+        budget_mode: BudgetMode = "exact",
+        packing: PackingMode = "knapsack",
+        output_format: HandoffFormat = "yaml",
+    ) -> ResumePacket:
+        """Restore the latest checkpoint + relevant durable project/global context."""
+        return self.handoffs.resume(
+            project=project,
+            query=query,
+            branch=self._resolve_branch(branch),
+            agent=agent,
+            checkpoint_id=checkpoint_id,
+            max_tokens=max_tokens,
+            as_of=parse_timestamp(as_of),
+            budget_mode=budget_mode,
+            packing=packing,
+            output_format=output_format,
+        )
+
+    def history(
+        self,
+        subject: str,
+        *,
+        predicate: str | None = None,
+        branch: str | None = None,
+        as_of: TimestampInput = None,
+        limit: int | None = None,
+    ) -> SubjectHistory:
+        """Inspect chronological bi-temporal belief evolution and supersession history."""
+        return self.handoffs.history(
+            subject,
+            predicate=predicate,
+            branch=self._resolve_branch(branch),
+            as_of=parse_timestamp(as_of),
+            limit=limit,
         )
 
     def current_branch(self) -> str:

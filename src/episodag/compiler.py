@@ -25,6 +25,7 @@ from episodag.models import (
     QueryExplanation,
     Tokenizer,
     canonical_json,
+    node_allowed_for_project,
     now_utc,
     resolve_tokenizer_info,
 )
@@ -65,6 +66,7 @@ class ContextCompiler:
         *,
         max_tokens: int,
         branch: str = "main",
+        project: str | None = None,
         as_of: float | None = None,
         recorded_as_of: float | None = None,
         include_causal_deps: bool = True,
@@ -106,6 +108,7 @@ class ContextCompiler:
             allowed_layers = frozenset(
                 l if isinstance(l, MemoryLayer) else MemoryLayer(l) for l in layers
             )
+        clean_project = project.strip() if project is not None and project.strip() else None
 
         # 1. Gather candidates + audit superseded, not-yet-valid, layer-excluded, and cross-branch matches.
         active_by_id: dict[str, MemoryNode] = {}
@@ -170,6 +173,22 @@ class ContextCompiler:
                     )
                 )
                 return False
+            if clean_project is not None:
+                allowed, scope_detail = node_allowed_for_project(node, clean_project)
+                if not allowed:
+                    _record_eviction(
+                        EvictedItem(
+                            node_id=node.node_id,
+                            layer=node.layer,
+                            branch=node.branch,
+                            content=node.content,
+                            token_cost=max(1, node.token_count),
+                            score=0.0,
+                            reason=EvictionReason.SCOPE_EXCLUDED,
+                            detail=scope_detail,
+                        )
+                    )
+                    return False
             active_by_id[node.node_id] = node
             return True
 
@@ -201,6 +220,11 @@ class ContextCompiler:
             _classify_branch_node(node)
 
         # 1d. Fallback to recent active nodes when query is empty or has sparse lexical matches.
+        if clean_project is not None:
+            proj_hits = self._storage.fts_search(clean_project, branch=branch, limit=64)
+            for node, _ in proj_hits:
+                _classify_branch_node(node)
+
         if not has_query_terms or len(active_by_id) < cfg.recent_fallback_limit:
             for node in self._storage.list_nodes(
                 branch=branch,
@@ -618,6 +642,7 @@ class ContextCompiler:
         *,
         max_tokens: int = 2048,
         branch: str = "main",
+        project: str | None = None,
         as_of: float | None = None,
         recorded_as_of: float | None = None,
         include_causal_deps: bool = True,
@@ -634,6 +659,7 @@ class ContextCompiler:
             query,
             max_tokens=max_tokens,
             branch=branch,
+            project=project,
             as_of=as_of,
             recorded_as_of=recorded_as_of,
             include_causal_deps=include_causal_deps,
