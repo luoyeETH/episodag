@@ -106,6 +106,14 @@ class TestMCPStdioSubprocess(unittest.TestCase):
                         "memory_branch",
                         "memory_diff",
                         "memory_stats",
+                        "remember",
+                        "recall",
+                        "forget",
+                        "checkpoint",
+                        "handoff",
+                        "resume",
+                        "explain",
+                        "history",
                     ],
                 )
 
@@ -353,7 +361,7 @@ class TestCLIEndToEnd(unittest.TestCase):
 
             r_init = self._run_cli("init", "--db", db, "--json")
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
-            self.assertEqual(json.loads(r_init.stdout)["schema_version"], 3)
+            self.assertEqual(json.loads(r_init.stdout)["schema_version"], 4)
 
             r_e1 = self._run_cli(
                 "ingest",

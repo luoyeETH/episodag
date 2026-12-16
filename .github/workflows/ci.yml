@@ -44,6 +44,7 @@ jobs:
           python examples/02_speculative_branching.py
           python examples/03_mcp_stdio_client.py
           python examples/04_custom_embedder_hook.py
+          python examples/05_claude_to_codex_handoff.py
 
       - name: Run benchmark & memory quality evaluation smoke tests
         run: |

@@ -33,7 +33,7 @@ class TestStorageAndBitemporal(unittest.TestCase):
                 migrations = store.conn.execute(
                     "SELECT version FROM schema_migrations ORDER BY version"
                 ).fetchall()
-                self.assertEqual([int(r["version"]) for r in migrations], [1, 2, 3])
+                self.assertEqual([int(r["version"]) for r in migrations], [1, 2, 3, 4])
 
     def test_fts_query_sanitization_handles_hostile_punctuation(self) -> None:
         self.assertEqual(sanitize_fts_query(""), "")
