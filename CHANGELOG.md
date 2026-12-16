@@ -5,6 +5,25 @@ All notable changes to `episodag` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-16
+
+### Added
+
+- **First-class cross-agent handoff & continuity engine** (`episodag.handoff`, `episodag.models`, `episodag.memory`):
+  - Added high-level `Episodag` workflow methods: `remember()`, `recall()`, `forget()`, `checkpoint()`, `get_checkpoint()`, `list_checkpoints()`, `handoff()`, `resume()`, and `history()`.
+  - Added structured, deterministic, strictly token-bounded `HandoffPacket` (`yaml` and `markdown` formats) compiling `Current Goal`, `Completed Tasks`, `Pending Tasks`, `Architecture Decisions` (enriched with upstream causal rationales and superseded predecessors), `Known Issues`, `Failed Attempts`, `Relevant Files`, `Next Steps`, and `Durable Preferences` with SHA-256 `determinism_hash` and priority-ordered post-render trimming under `max_tokens`.
+  - Added single-call `ResumePacket` (`resume()`) combining the latest project checkpoint, structured handoff dossier, and project-scoped compiled `ContextBundle` + `ProvenanceReceipt` strictly bounded by `max_tokens`.
+  - Added safe `forget()` supporting audit-preserving soft-close (`valid_to` + `metadata["forgotten"]`, default) and hard delete (`hard=True`) with automatic protection for pinned invariants and causal ancestors of surviving active memories unless `force=True`.
+  - Added `history(subject)` inspecting chronological bi-temporal belief evolution (`active`, `superseded`, `forgotten`, `not_yet_valid`, `expired`) with supersession and causal lineage pointers.
+- **SQLite Schema v4 branch-scoped checkpoints** (`episodag.storage`, `episodag.branching`):
+  - Added automatic `v3 -> v4` migration creating `checkpoints` and `snapshot_checkpoints` tables with branch isolation across `fork()`, `snapshot()`, `rollback()`, and `merge()`.
+  - Added optional `project` filtering in `ContextCompiler.compile()` and `explain_query()` with explicit `EvictionReason.SCOPE_EXCLUDED` auditing when memories belong to another project while retaining global durable preferences.
+- **Streamlined MCP server & CLI workflows** (`episodag.mcp_server`, `episodag.cli`):
+  - Exposed 8 streamlined cross-agent MCP tools (`remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `explain`, `history`) alongside all 7 backward-compatible `memory_*` tools (`15` total).
+  - Added matching CLI subcommands (`remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `history`) and `--project` filtering on `compile` and `explain`.
+- **End-to-end Claude Code → Codex demo & verification suite** (`examples/05_claude_to_codex_handoff.py`, `tests/test_handoff_and_workflows.py`):
+  - Added a self-contained two-session live `stdio` MCP walkthrough proving zero-re-explanation Claude Code → Codex handoff over one shared SQLite file, plus 9 new unit, migration, budget-boundary, CLI, and MCP integration tests (`37` total).
+
 ## [0.5.0] - 2026-12-15
 
 ### Added
@@ -73,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQLite WAL + FTS5 storage engine** (`episodag.storage`): zero-dependency persistence with versioned schema migrations (`v1`, `v2`), external-content FTS5 indexing with automatic triggers, branch-scoped views, deterministic SHA-256 content hashing, and bi-temporal valid-time / system-time queries.
 - **Causal DAG engine** (`episodag.graph`): strict cycle prevention on causal edges with exact cycle-path diagnostics, deterministic `ancestors()` / `descendants()` traversal, `explain(node_id)` provenance dossiers, and automatic contradiction detection with history-preserving belief supersession.
 
+[0.6.0]: https://github.com/luoyeETH/episodag/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/luoyeETH/episodag/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/luoyeETH/episodag/compare/v0.4.0...v0.4.2
 [0.4.0]: https://github.com/luoyeETH/episodag/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/luoyeETH/episodag/compare/v0.2.0...v0.3.0

@@ -23,7 +23,7 @@ With `episodag`, both Claude Code and Codex connect to the **exact same local SQ
 
 ---
 
-## Shared MCP Configuration (Works Today in `v0.4.2`)
+## Shared MCP Configuration (Works Out of the Box)
 
 Point both **Claude Code** and **Codex** (and **Cursor**) at the same database path:
 
@@ -40,11 +40,112 @@ Point both **Claude Code** and **Codex** (and **Cursor**) at the same database p
 
 ---
 
-## Part A: How It Works Today (`v0.4.2`)
+## Part A: Seamless `v0.6.0` Workflow (`remember` / `checkpoint` / `handoff` / `resume`)
 
-### Day 1 — Claude Code Records Decisions, Failures, and Working State
+> **Runnable live MCP script:** Execute [`examples/05_claude_to_codex_handoff.py`](../../examples/05_claude_to_codex_handoff.py) to run this exact two-session Claude Code → Codex MCP handoff end-to-end against one shared SQLite file.
 
-Through MCP (`memory_ingest`) or CLI (`episodag ingest`), Day 1 records durable invariants, episodes, and causal links:
+### Day 1 — Claude Code Records Decisions, Failures, Issues, and a Checkpoint
+
+```bash
+DB=/path/to/my-app-memory.db
+
+# 1. Pin global style preference & project constraint
+episodag remember "Prefer pure stdlib Python 3.11+ with strict mypy typing and focused modules." \
+  --db "$DB" --scope global --kind preference \
+  --subject user.style --predicate python_conventions --value stdlib-strict-typing --pin --agent claude-code
+
+episodag remember "All app state must stay local on disk with zero external DB daemons." \
+  --db "$DB" --project my-app --kind constraint \
+  --subject my-app.constraint --predicate storage_mode --value local-only --pin --agent claude-code
+
+# 2. Record initial plan, friction episode, and superseded SQLite decision
+episodag remember "Initial plan considered PostgreSQL for storage." \
+  --db "$DB" --project my-app --kind decision \
+  --subject my-app.storage --predicate engine --value postgresql --agent claude-code
+
+# Capture episode node ID (e.g. epi_...)
+episodag remember "PostgreSQL required Docker setup and broke offline single-command CLI onboarding." \
+  --db "$DB" --project my-app --kind episode --agent claude-code
+
+episodag remember "Use single-file SQLite WAL + FTS5 instead of PostgreSQL for offline portability." \
+  --db "$DB" --project my-app --kind decision \
+  --subject my-app.storage --predicate engine --value sqlite \
+  --derived-from <epi_id> --file src/episodag/storage.py --agent claude-code
+
+# 3. Record failed attempt, open bug, and structured working checkpoint
+episodag remember "Redis cache sidecar rejected: violates offline zero-daemon requirement." \
+  --db "$DB" --project my-app --kind failed_attempt --agent claude-code
+
+episodag remember "ASCII-only regex strips CJK tokens during FTS5 search." \
+  --db "$DB" --project my-app --kind issue \
+  --file src/episodag/storage.py --file src/episodag/scoring.py --agent claude-code
+
+episodag checkpoint --db "$DB" --project my-app --agent claude-code \
+  --goal "Ship deterministic local-first search with full CJK support" \
+  --completed "Migrated storage plan from PostgreSQL to single-file SQLite WAL + FTS5" \
+  --completed "Fixed concurrent WAL reader timeout (busy_timeout=5000)" \
+  --pending "Add CJK bigram tokenization to FTS5 sanitizer and TF-IDF scorer" \
+  --pending "Write boundary tests for Chinese, JSON, code, and Emoji inputs" \
+  --file src/episodag/storage.py --file src/episodag/scoring.py \
+  --next-step "Update FTS tokenizer and TF-IDF regex to preserve CJK tokens and add regression tests"
+
+# Generate deterministic, strictly token-bounded handoff dossier (YAML or --format markdown)
+episodag handoff --db "$DB" --project my-app --from-agent claude-code --to-agent codex --max-tokens 512
+```
+
+Produces a deterministic, strictly token-bounded handoff dossier (verified output from `examples/05_claude_to_codex_handoff.py`):
+
+```yaml
+project: my-app
+branch: main
+checkpoint_id: chk_948ac24a6cb1cce4
+from_agent: claude-code
+to_agent: codex
+generated_at: 2026-12-14T18:35:00Z
+
+current_goal: "Ship deterministic local-first search with full CJK support"
+completed_tasks:
+  - "Migrated storage plan from PostgreSQL to single-file SQLite WAL + FTS5"
+  - "Fixed concurrent WAL reader timeout (busy_timeout=5000)"
+pending_tasks:
+  - "Add CJK bigram tokenization to FTS5 sanitizer and TF-IDF scorer"
+  - "Write boundary tests for Chinese, JSON, code, and Emoji inputs"
+architecture_decisions:
+  - "Use single-file SQLite WAL + FTS5 instead of PostgreSQL for offline portability. (supersedes: postgresql | derived_from: PostgreSQL required Docker setup and broke offline single-command CLI onboarding.)"
+known_issues:
+  - "ASCII-only regex strips CJK tokens during FTS5 search."
+failed_attempts:
+  - "Redis cache sidecar rejected: violates offline zero-daemon requirement."
+relevant_files:
+  - "src/episodag/storage.py"
+  - "src/episodag/scoring.py"
+next_steps:
+  - "Update FTS tokenizer and TF-IDF regex to preserve CJK tokens and add regression tests"
+durable_preferences:
+  - "All app state must stay local on disk with zero external DB daemons."
+  - "Prefer pure stdlib Python 3.11+ with strict mypy typing and focused modules."
+```
+
+### Day 2 — Codex Resumes With One Command (Zero Re-Explanation)
+
+```bash
+# Single-call resume (via CLI or MCP `resume`):
+episodag resume --db "$DB" --project my-app --agent codex --max-tokens 768 --receipt
+
+# Inspect full belief evolution & supersession timeline for storage engine:
+episodag history my-app.storage --db "$DB"
+
+# Inspect why SQLite is selected and PostgreSQL is excluded:
+episodag explain "why SQLite instead of PostgreSQL" --db "$DB" --project my-app
+```
+
+Codex receives the exact project handoff packet + compiled durable preferences + causal evidence strictly bounded by `max_tokens`, while superseded PostgreSQL beliefs and unrelated projects are automatically excluded and audited in `ProvenanceReceipt` (`superseded` / `scope_excluded`).
+
+---
+
+## Part B: Low-Level Primitives (`ingest` / `compile` / `explain`)
+
+All original low-level commands (`ingest`, `link`, `compile`, `explain`) and `memory_*` MCP tools remain 100% backward-compatible:
 
 ```bash
 DB=/path/to/my-app-memory.db
@@ -101,50 +202,4 @@ What Codex receives deterministically:
 4. **Current working scratchpad** (open CJK bug + exact next step).
 5. **Superseded PostgreSQL plan automatically excluded**—and audited in `ProvenanceReceipt.evicted` as `reason: "superseded"`, never confusing Codex about which database is active.
 
-If Codex wants deeper rationale on why SQLite was chosen, it calls `memory_explain` on the decision node and receives the complete topological causal chain (`Docker friction episode -> SQLite decision`), plus `supersedes: [PostgreSQL belief]`.
-
----
-
-## Part B: Target Seamless UX in `v0.6.0` (`checkpoint` / `handoff` / `resume`)
-
-In `v0.4.2`, the agent (or developer) still chooses `layer`, `subject`/`predicate`/`value`, and `query` manually. `v0.6.0` layers first-class cross-agent continuity commands directly over the same SQLite + causal DAG engine:
-
-```bash
-# End of Day 1 (triggered by Claude Code via MCP `handoff` or CLI):
-episodag handoff --project my-app
-```
-
-Produces a deterministic, structured, token-bounded handoff dossier:
-
-```yaml
-project: my-app
-branch: main
-checkpoint_id: chk_9f2a1b4c
-generated_at: 2026-12-14T18:30:00Z
-
-current_goal: "Ship deterministic local-first search with full CJK support"
-completed_tasks:
-  - "Migrated storage plan from PostgreSQL to single-file SQLite WAL + FTS5"
-  - "Fixed concurrent WAL reader timeout (busy_timeout=5000)"
-pending_tasks:
-  - "Add CJK bigram tokenization to FTS5 sanitizer and TF-IDF scorer"
-  - "Write boundary tests for Chinese, JSON, code, and Emoji inputs"
-architecture_decisions:
-  - "Use SQLite WAL + FTS5 instead of PostgreSQL (derived_from: offline zero-daemon constraint)"
-known_issues:
-  - "ASCII-only regex drops CJK tokens during search"
-failed_attempts:
-  - "Redis cache sidecar (rejected: breaks offline zero-daemon requirement)"
-relevant_files:
-  - "src/episodag/storage.py"
-  - "src/episodag/scoring.py"
-next_steps:
-  - "Update _FTS_TOKEN_RE and _TERM_RE to preserve CJK tokens and add unit tests"
-```
-
-```bash
-# Start of Day 2 (triggered automatically by Codex via MCP `resume`):
-episodag resume --project my-app --max-tokens 1024
-```
-
-Codex loads the exact project handoff packet + active `global` user preferences + causal provenance receipts in one call—turning *"Switch models. Keep your memory."* from a manual workflow into a single command.
+If Codex wants deeper rationale on why SQLite was chosen, it calls `explain` (or `memory_explain`) on the decision node and receives the complete topological causal chain (`Docker friction episode -> SQLite decision`), plus `supersedes: [PostgreSQL belief]`.

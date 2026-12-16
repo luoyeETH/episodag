@@ -68,7 +68,7 @@ Most agent memory layers treat memory as a flat vector bucket or require cloud A
 - **Built-In Zero-Dep MCP Server**: Mount directly into Claude Code, Codex, or Cursor via `episodag serve-mcp` over `stdio` JSON-RPC 2.0 (supporting both newline-delimited JSON and `Content-Length` framing).
 - **Pure Stdlib Core, Optional Adapters**: Zero third-party runtime dependencies in the core package; exact tokenizers (e.g., `tiktoken`), neural embeddings, and future extractors plug in via minimal PEP 544 protocols or optional extras without forcing cloud lock-in.
 
-> **Honest status (`v0.5.0`):** Core local storage (Schema v3 with CJK FTS5 indexing), causal DAG, bi-temporal belief revision, branching/merging, **strict post-render token-budget compilation** (`exact` vs. `estimated` modes), query-level & node-level `explain`, reproducible quality & 10k-node benchmarks, CLI, and 7-tool MCP server ship today. First-class 4-level scopes (`global`/`workspace`/`project`/`session`), high-level `checkpoint` / `handoff` / `resume` workflows, and the local web dashboard are tracked openly on the [Roadmap](./docs/roadmap.md) and [Known Limitations](./docs/limitations.md).
+> **Honest status (`v0.6.0`):** Core local storage (Schema v4 with CJK FTS5 indexing & branch-scoped checkpoints), causal DAG, bi-temporal belief revision, branching/merging, **strict post-render token-budget compilation** (`exact` vs. `estimated` modes), query-level & node-level `explain`, **first-class cross-agent `checkpoint` / `handoff` / `resume` continuity**, streamlined CLI & 15-tool MCP server (`remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `explain`, `history` + backward-compatible `memory_*`), and reproducible quality & 10k-node benchmarks ship today. Full 4-level hierarchical scope precedence (`global`/`workspace`/`project`/`session`), source-trust supersession guardrails, and the local web dashboard are tracked openly on the [Roadmap](./docs/roadmap.md) and [Known Limitations](./docs/limitations.md).
 
 ---
 
@@ -138,19 +138,34 @@ Or without a global install:
 }
 ```
 
-#### Currently Exposed MCP Tools (`v0.5.0`)
+#### Exposed MCP Tools (`v0.6.0`)
+
+**Streamlined Cross-Agent Workflow Tools**
+
+| Tool | Purpose |
+| --- | --- |
+| `remember` | Save a memory with ergonomic layer inference, `project`/`scope` routing, causal links, and agent provenance |
+| `recall` | Retrieve and compile a strict token-bounded context bundle (with optional `project` isolation) |
+| `forget` | Safely soft-close (audit-preserving default) or hard-prune memories while protecting pinned invariants and causal ancestors |
+| `checkpoint` | Snapshot current working goal, completed/pending tasks, known issues, failed attempts, files, and next steps |
+| `handoff` | Generate a deterministic, token-bounded cross-agent handoff dossier (`yaml` or `markdown`) with causal rationales |
+| `resume` | Restore the latest checkpoint + structured handoff + compiled durable project/global context in one call |
+| `explain` | Explain *why* memories were selected/excluded for a natural-language `query`, or trace a `node_id`'s causal lineage |
+| `history` | Inspect chronological bi-temporal belief evolution (`active`, `superseded`, `forgotten`, `not_yet_valid`) for a subject |
+
+**Backward-Compatible Low-Level Primitives (`memory_*`)**
 
 | Tool | Purpose |
 | --- | --- |
 | `memory_ingest` | Store a `working`, `episodic`, or bi-temporal `semantic` node with causal links & auto-supersession |
 | `memory_link` | Add a typed edge (`caused_by`, `supports`, `contradicts`, `supersedes`, `derived_from`) with cycle enforcement |
 | `memory_compile` | Deterministically compile a token-bounded context bundle (`exact` rendered ceiling or `estimated` mode) + `ProvenanceReceipt` |
-| `memory_explain` | Explain *why* memories were selected/excluded for a natural-language `query`, or trace a `node_id`'s causal lineage |
+| `memory_explain` | Explain a `query` selection/eviction audit or a `node_id`'s causal lineage |
 | `memory_branch` | Execute `list`, `fork`, `checkout`, `snapshot`, `list_snapshots`, `rollback`, `merge`, or `delete` |
 | `memory_diff` | Diff two branches including semantic contradiction & cycle conflict preview |
-| `memory_stats` | Inspect schema version, branch count, layer distribution, edge counts, and DB size |
+| `memory_stats` | Inspect schema version, branch count, checkpoint count, layer distribution, edge counts, and DB size |
 
-See [docs/case-studies/claude-code-to-codex-handoff.md](./docs/case-studies/claude-code-to-codex-handoff.md) for a full Claude Code → Codex continuity walkthrough (both current `v0.4.2` usage and the upcoming `v0.6.0` `handoff` / `resume` workflow).
+See [docs/case-studies/claude-code-to-codex-handoff.md](./docs/case-studies/claude-code-to-codex-handoff.md) and run `python3 examples/05_claude_to_codex_handoff.py` for a live two-session Claude Code → Codex MCP handoff walkthrough.
 
 ### 2. Python SDK
 
@@ -221,8 +236,27 @@ with Episodag("agent_memory.db") as mem:
 
 ```bash
 $ episodag init --db agent.db
-Initialized episodag store at agent.db (schema v2, branch=main)
+Initialized episodag store at agent.db (schema v4, branch=main)
 
+# Streamlined cross-agent handoff workflow (v0.6.0):
+$ episodag remember "Use single-file SQLite WAL + FTS5 for offline portability." \
+    --db agent.db --project my-app --kind decision \
+    --subject my-app.storage --predicate engine --value sqlite --agent claude-code
+
+$ episodag checkpoint --db agent.db --project my-app --agent claude-code \
+    --goal "Ship deterministic local-first search with full CJK support" \
+    --completed "Migrated storage plan from PostgreSQL to SQLite WAL + FTS5" \
+    --pending "Add CJK regression tests" \
+    --next-step "Run full unittest suite"
+
+$ episodag handoff --db agent.db --project my-app --from-agent claude-code --to-agent codex --max-tokens 512
+$ episodag resume  --db agent.db --project my-app --agent codex --max-tokens 768 --receipt
+$ episodag history my-app.storage --db agent.db
+```
+
+Low-level primitives & query-level `explain`:
+
+```bash
 $ episodag ingest "Observed 950ms p99 write latency on us-east-1 primary" \
     --db agent.db --layer episodic \
     --valid-from 2026-01-10T09:00:00Z --recorded-at 2026-01-10T09:00:00Z
@@ -283,7 +317,7 @@ excluded:
     detail: superseded_by=sem_60890236cb82aa7c
 ```
 
-Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain` (supports both natural-language queries and `node_id`), `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
+Available CLI commands: `remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `history`, `explain` (supports both natural-language queries and `node_id`), `init`, `ingest`, `link`, `compile`, `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
 
 ---
 
@@ -296,10 +330,10 @@ Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain` (supports
 | [ADR 002: Why a Causal DAG](./docs/design-decisions/002-why-causal-dag.md) | Cycle-enforced provenance edges, `explain()`, causal dependency pulling, and safe GC |
 | [ADR 003: Token Budget Strategy](./docs/design-decisions/003-token-budget-strategy.md) | 0/1 knapsack DP, pluggable tokenizers, audit of `v0.4.2` content-only counting, and `v0.5.0` exact rendered budgets |
 | [ADR 004: Memory Supersession](./docs/design-decisions/004-memory-supersession.md) | Bi-temporal belief revision, non-destructive history, preference drift, and scoped exceptions |
-| [Known Limitations & Non-Goals](./docs/limitations.md) | Candid catalog of current `v0.4.2` blind spots, scaling boundaries, and what we intentionally will not build |
-| [Roadmap (`v0.5.0` → `v1.0.0`)](./docs/roadmap.md) | Version milestones from strict token budgets & evals through cross-agent handoff and local dashboard |
-| [Benchmarks & Evaluation Plan](./docs/benchmarks/README.md) | Reproducible 10k-node systems benchmark + `v0.5.0` retrieval/temporal accuracy evaluation plan |
-| [Case Study: Claude Code → Codex Handoff](./docs/case-studies/claude-code-to-codex-handoff.md) | Practical cross-model continuity walkthrough (today on `v0.4.2` and target `v0.6.0` UX) |
+| [Known Limitations & Non-Goals](./docs/limitations.md) | Candid catalog of current `v0.6.0` blind spots, scaling boundaries, and what we intentionally will not build |
+| [Roadmap (`v0.5.0` → `v1.0.0`)](./docs/roadmap.md) | Version milestones from strict token budgets & cross-agent handoff through scopes and local dashboard |
+| [Benchmarks & Evaluation Plan](./docs/benchmarks/README.md) | Reproducible 10k-node systems benchmark + retrieval/temporal accuracy evaluation suite |
+| [Case Study: Claude Code → Codex Handoff](./docs/case-studies/claude-code-to-codex-handoff.md) | Live cross-model continuity walkthrough using `v0.6.0` `remember` / `checkpoint` / `handoff` / `resume` |
 
 ---
 
@@ -308,8 +342,8 @@ Available CLI commands: `init`, `ingest`, `link`, `compile`, `explain` (supports
 | Version | Status | Focus |
 | --- | --- | --- |
 | **`v0.5.0`** | **Shipped** | Strict post-render token budget enforcement (`exact` / `estimated`), CJK FTS5 + TF-IDF indexing (Schema v3), query-level `explain`, and reproducible memory quality benchmarks |
-| **`v0.6.0`** | Next | First-class cross-agent handoff (`checkpoint`, `handoff`, `resume`) and streamlined MCP tools (`remember`, `recall`, `forget`, `history`) |
-| **`v0.7.0`** | Planned | 4-level scope isolation (`global`, `workspace`, `project`, `session`), source-trust provenance (`explicit` vs. `inferred` vs. `external`), and optional auto-extraction |
+| **`v0.6.0`** | **Shipped** | First-class cross-agent handoff (`checkpoint`, `handoff`, `resume`), Schema v4 branch-scoped checkpoints, streamlined CLI & MCP tools (`remember`, `recall`, `forget`, `history`, `explain`), and live Claude Code → Codex demo |
+| **`v0.7.0`** | **Next** | 4-level hierarchical scope precedence (`global`, `workspace`, `project`, `session`), source-trust provenance guardrails (`explicit` vs. `inferred` vs. `external`), and optional auto-extraction |
 | **`v0.8.0`** | Planned | Local web UI (`episodag dashboard`) with interactive Knowledge Graph, Timeline, Branch diff, Playground, and Conflict resolver |
 | **`v0.9.0`** | Planned | Export/import, migration, snapshot backup, and portable local-first sync |
 | **`v1.0.0`** | Planned | Stable Python/CLI/MCP APIs, adapter plugin ecosystem, and GA release |
@@ -358,14 +392,15 @@ Full methodology, dataset details, and `LongMemEval` / `LoCoMo` runner instructi
 ## Examples & Tests
 
 ```bash
-# Run all 28 unit, invariant, rendered-budget, CJK, branching, CLI, and live MCP tests
+# Run all 37 unit, invariant, rendered-budget, CJK, branching, handoff, CLI, and live MCP tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# Run all 4 end-to-end Python examples
+# Run all 5 end-to-end Python examples
 python3 examples/01_belief_revision_and_explain.py
 python3 examples/02_speculative_branching.py
 python3 examples/03_mcp_stdio_client.py
 python3 examples/04_custom_embedder_hook.py
+python3 examples/05_claude_to_codex_handoff.py
 ```
 
 ---

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
 from episodag.graph import CausalGraph, beliefs_contradict
+from episodag.handoff import HandoffEngine, VALID_SCOPES
 from episodag.mcp_server import MCPServer
 from episodag.memory import Episodag
 from episodag.models import (
@@ -17,6 +18,7 @@ from episodag.models import (
     BudgetMode,
     CallableTokenizer,
     CausalEdge,
+    Checkpoint,
     CompiledItem,
     ContextBundle,
     CycleError,
@@ -27,7 +29,14 @@ from episodag.models import (
     EvictedItem,
     EvictionReason,
     Explanation,
+    ForgetMode,
+    ForgetResult,
     GCReport,
+    HandoffDecision,
+    HandoffFormat,
+    HandoffPacket,
+    HistoryEntry,
+    HistoryStatus,
     MemoryLayer,
     MemoryNode,
     MergeConflict,
@@ -40,10 +49,12 @@ from episodag.models import (
     QueryExplainExcluded,
     QueryExplainSelected,
     QueryExplanation,
+    ResumePacket,
     SchemaMigrationError,
     ScoreBreakdown,
     SnapshotInfo,
     StoreStats,
+    SubjectHistory,
     TiktokenTokenizer,
     Tokenizer,
     TokenizerMode,
@@ -60,6 +71,7 @@ __all__ = [
     "CallableTokenizer",
     "CausalEdge",
     "CausalGraph",
+    "Checkpoint",
     "CompiledItem",
     "ContextBundle",
     "ContextCompiler",
@@ -73,7 +85,15 @@ __all__ = [
     "EvictedItem",
     "EvictionReason",
     "Explanation",
+    "ForgetMode",
+    "ForgetResult",
     "GCReport",
+    "HandoffDecision",
+    "HandoffEngine",
+    "HandoffFormat",
+    "HandoffPacket",
+    "HistoryEntry",
+    "HistoryStatus",
     "HybridScorer",
     "MCPServer",
     "MemoryLayer",
@@ -89,6 +109,7 @@ __all__ = [
     "QueryExplainExcluded",
     "QueryExplainSelected",
     "QueryExplanation",
+    "ResumePacket",
     "SCHEMA_VERSION",
     "SchemaMigrationError",
     "ScoreBreakdown",
@@ -97,10 +118,12 @@ __all__ = [
     "SnapshotInfo",
     "Storage",
     "StoreStats",
+    "SubjectHistory",
     "TfidfCosineScorer",
     "TiktokenTokenizer",
     "Tokenizer",
     "TokenizerMode",
+    "VALID_SCOPES",
     "__version__",
     "beliefs_contradict",
 ]
