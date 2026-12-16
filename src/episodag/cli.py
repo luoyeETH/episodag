@@ -100,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("query", nargs="?", default="", help="Retrieval query.")
     p_compile.add_argument("--max-tokens", type=int, default=512, help="Strict token budget ceiling.")
     p_compile.add_argument("--branch", default=None, help="Branch to compile from.")
+    p_compile.add_argument("--project", default=None, help="Optional project filter (keeps global preferences).")
     p_compile.add_argument("--as-of", default=None, help="Bi-temporal valid-time instant (ISO-8601 or epoch).")
     p_compile.add_argument("--recorded-as-of", default=None, help="System-time instant (ISO-8601 or epoch).")
     p_compile.add_argument(
@@ -138,6 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_explain.add_argument("--query", dest="force_query", action="store_true", help="Force query-level retrieval explanation.")
     p_explain.add_argument("--node", dest="force_node", action="store_true", help="Force node-level causal lineage explanation.")
     p_explain.add_argument("--branch", default=None, help="Branch to inspect.")
+    p_explain.add_argument("--project", default=None, help="Optional project filter (query mode).")
     p_explain.add_argument("--as-of", default=None, help="Optional bi-temporal valid-time cutoff.")
     p_explain.add_argument("--recorded-as-of", default=None, help="Optional system-time cutoff (query mode).")
     p_explain.add_argument("--max-tokens", type=int, default=2048, help="Token budget for query explanation (default: 2048).")
@@ -237,6 +239,148 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_mcp)
     p_mcp.add_argument("--default-branch", default=None, help="Optional default branch for MCP calls.")
 
+    # ---- Streamlined v0.6.0 cross-agent workflow commands ----
+
+    # remember
+    p_rem = sub.add_parser(
+        "remember",
+        help="Save a memory with ergonomic layer inference, project/scope routing, and provenance.",
+    )
+    _add_common_flags(p_rem)
+    p_rem.add_argument("content", help="Memory text content.")
+    p_rem.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_rem.add_argument(
+        "--scope",
+        choices=["global", "workspace", "project", "session"],
+        default="",
+        help="Optional scope label (auto-inferred when omitted).",
+    )
+    p_rem.add_argument(
+        "--kind",
+        default="",
+        help="Semantic role (decision, preference, issue, failure, completed_task, pending_task, next_step, fact, episode).",
+    )
+    p_rem.add_argument(
+        "--layer",
+        choices=[m.value for m in MemoryLayer],
+        default=None,
+        help="Optional explicit layer (auto-inferred when omitted).",
+    )
+    p_rem.add_argument("--branch", default=None, help="Target branch.")
+    p_rem.add_argument("--subject", default="", help="Belief subject key.")
+    p_rem.add_argument("--predicate", default="", help="Belief predicate/relation key.")
+    p_rem.add_argument("--value", default="", help="Canonical belief value.")
+    p_rem.add_argument("--confidence", type=float, default=1.0, help="Confidence score in [0.0, 1.0].")
+    p_rem.add_argument("--pin", action="store_true", help="Pin memory as high-priority invariant.")
+    p_rem.add_argument("--agent", default="", help="Originating agent/model (e.g. 'claude-code').")
+    p_rem.add_argument("--source", default="", help="Provenance source label.")
+    p_rem.add_argument("--file", dest="files", action="append", default=[], help="Related file path (repeatable).")
+    p_rem.add_argument("--tag", action="append", default=[], help="Tag (repeatable).")
+    p_rem.add_argument("--valid-from", default=None, help="Bi-temporal valid_from (ISO-8601 UTC or epoch).")
+    p_rem.add_argument("--recorded-at", default=None, help="System recorded_at (ISO-8601 UTC or epoch).")
+    p_rem.add_argument("--node-id", default=None, help="Optional explicit node ID.")
+    p_rem.add_argument("--caused-by", action="append", default=[], help="Causal predecessor ID (repeatable).")
+    p_rem.add_argument("--derived-from", action="append", default=[], help="Source lineage ID (repeatable).")
+    p_rem.add_argument("--supports", action="append", default=[], help="Supported belief ID (repeatable).")
+    p_rem.add_argument("--no-supersede", action="store_true", help="Record contradictions without auto-superseding.")
+
+    # recall
+    p_rec = sub.add_parser("recall", help="Retrieve and compile a deterministic token-bounded context bundle.")
+    _add_common_flags(p_rec)
+    p_rec.add_argument("query", nargs="?", default="", help="Retrieval query.")
+    p_rec.add_argument("--project", default=None, help="Optional project filter (keeps global preferences).")
+    p_rec.add_argument("--max-tokens", type=int, default=1024, help="Strict token budget ceiling (default: 1024).")
+    p_rec.add_argument("--branch", default=None, help="Branch to recall from.")
+    p_rec.add_argument("--as-of", default=None, help="Bi-temporal valid-time instant.")
+    p_rec.add_argument("--recorded-as-of", default=None, help="System-time instant.")
+    p_rec.add_argument("--packing", choices=["knapsack", "greedy"], default="knapsack")
+    p_rec.add_argument("--budget-mode", choices=["exact", "estimated"], default="exact")
+    p_rec.add_argument("--min-score", type=float, default=0.0)
+    p_rec.add_argument("--layer", action="append", choices=[m.value for m in MemoryLayer], default=None)
+    p_rec.add_argument("--no-causal-deps", action="store_true")
+    p_rec.add_argument("--receipt", action="store_true", help="Print full provenance receipt breakdown.")
+
+    # forget
+    p_fgt = sub.add_parser("forget", help="Soft-close (default) or hard-prune targeted memory node(s) safely.")
+    _add_common_flags(p_fgt)
+    p_fgt.add_argument("node_id", nargs="?", default=None, help="Target memory node ID.")
+    p_fgt.add_argument("--subject", default=None, help="Target belief subject key (alternative to node_id).")
+    p_fgt.add_argument("--predicate", default=None, help="Optional predicate filter with --subject.")
+    p_fgt.add_argument("--branch", default=None, help="Target branch.")
+    p_fgt.add_argument("--hard", action="store_true", help="Permanently delete instead of soft-closing.")
+    p_fgt.add_argument("--force", action="store_true", help="Override pinned and causal-ancestor safety guards.")
+    p_fgt.add_argument("--reason", default="", help="Optional audit reason for forgetting.")
+    p_fgt.add_argument("--as-of", default=None, help="Effective timestamp (ISO-8601 or epoch).")
+
+    # checkpoint
+    p_chk = sub.add_parser(
+        "checkpoint",
+        help="Snapshot current working goal, progress, open issues, and next steps (or list checkpoints).",
+    )
+    _add_common_flags(p_chk)
+    p_chk.add_argument("--list", dest="list_mode", action="store_true", help="List saved checkpoints.")
+    p_chk.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_chk.add_argument("--goal", default="", help="Current working goal.")
+    p_chk.add_argument("--completed", action="append", default=[], help="Completed task (repeatable).")
+    p_chk.add_argument("--pending", action="append", default=[], help="Pending task (repeatable).")
+    p_chk.add_argument("--issue", action="append", default=[], help="Known issue/bug (repeatable).")
+    p_chk.add_argument("--failed", action="append", default=[], help="Failed/rejected attempt (repeatable).")
+    p_chk.add_argument("--file", dest="files", action="append", default=[], help="Relevant file path (repeatable).")
+    p_chk.add_argument("--next-step", action="append", default=[], help="Planned next step (repeatable).")
+    p_chk.add_argument("--summary", default="", help="Optional session summary.")
+    p_chk.add_argument("--agent", default="", help="Originating agent (e.g. 'claude-code').")
+    p_chk.add_argument("--branch", default=None, help="Target branch.")
+    p_chk.add_argument("--created-at", default=None, help="Optional explicit timestamp.")
+    p_chk.add_argument("--checkpoint-id", default=None, help="Optional explicit checkpoint ID.")
+    p_chk.add_argument("--no-node", action="store_true", help="Skip creating a linked working memory node.")
+    p_chk.add_argument("--limit", type=int, default=20, help="Maximum checkpoints to display with --list.")
+
+    # handoff
+    p_hnd = sub.add_parser(
+        "handoff",
+        help="Generate a deterministic, strictly token-bounded cross-agent handoff packet.",
+    )
+    _add_common_flags(p_hnd)
+    p_hnd.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_hnd.add_argument("--branch", default=None, help="Source branch.")
+    p_hnd.add_argument("--from-agent", default="", help="Outgoing agent name.")
+    p_hnd.add_argument("--to-agent", default="", help="Incoming agent name.")
+    p_hnd.add_argument("--checkpoint-id", default=None, help="Specific checkpoint ID (defaults to latest).")
+    p_hnd.add_argument("--max-tokens", type=int, default=1024, help="Strict token budget ceiling (default: 1024).")
+    p_hnd.add_argument("--as-of", default=None, help="Bi-temporal valid-time instant.")
+    p_hnd.add_argument("--budget-mode", choices=["exact", "estimated"], default="exact")
+    p_hnd.add_argument("--format", dest="output_format", choices=["yaml", "markdown"], default="yaml")
+
+    # resume
+    p_res = sub.add_parser(
+        "resume",
+        help="Restore latest checkpoint + structured handoff + relevant durable project/global context.",
+    )
+    _add_common_flags(p_res)
+    p_res.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_res.add_argument("--query", default="", help="Optional focus query for additional context.")
+    p_res.add_argument("--agent", default="", help="Resuming agent name (e.g. 'codex').")
+    p_res.add_argument("--branch", default=None, help="Branch to resume from.")
+    p_res.add_argument("--checkpoint-id", default=None, help="Specific checkpoint ID (defaults to latest).")
+    p_res.add_argument("--max-tokens", type=int, default=1024, help="Strict token budget ceiling (default: 1024).")
+    p_res.add_argument("--as-of", default=None, help="Bi-temporal valid-time instant.")
+    p_res.add_argument("--budget-mode", choices=["exact", "estimated"], default="exact")
+    p_res.add_argument("--packing", choices=["knapsack", "greedy"], default="knapsack")
+    p_res.add_argument("--format", dest="output_format", choices=["yaml", "markdown"], default="yaml")
+    p_res.add_argument("--receipt", action="store_true", help="Print compiled context provenance receipt.")
+
+    # history
+    p_hist = sub.add_parser(
+        "history",
+        help="Inspect chronological bi-temporal belief evolution and supersession history for a subject.",
+    )
+    _add_common_flags(p_hist)
+    p_hist.add_argument("subject", help="Subject key (e.g. 'my-app.storage').")
+    p_hist.add_argument("--predicate", default=None, help="Optional predicate filter.")
+    p_hist.add_argument("--branch", default=None, help="Branch to inspect.")
+    p_hist.add_argument("--as-of", default=None, help="Reference timestamp for active/superseded status.")
+    p_hist.add_argument("--limit", type=int, default=None, help="Maximum most-recent entries to display.")
+
     # demo
     p_demo = sub.add_parser("demo", help="Run a self-contained end-to-end showcase.")
     _add_common_flags(p_demo)
@@ -247,6 +391,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
+
+
+def _print_bundle_human(bundle: Any, *, show_receipt: bool) -> None:
+    if bundle.text:
+        print(bundle.text)
+    else:
+        print("(empty context bundle)")
+    if show_receipt:
+        r = bundle.receipt
+        print("\n--- Provenance Receipt ---")
+        print(
+            f"branch={r.branch} tokens={r.used_tokens}/{r.max_tokens} "
+            f"(rendered={r.rendered_tokens}, content={r.content_tokens}, "
+            f"budget_mode={r.budget_mode}, tokenizer={r.tokenizer_name}/{r.tokenizer_mode}) "
+            f"included={len(r.included)} evicted={len(r.evicted)} "
+            f"packing={r.packing} compile_ms={r.compile_ms:.2f}"
+        )
+        if r.omitted_edges or r.trimmed_items:
+            print(
+                f"post_render_adjustments: trimmed_items={r.trimmed_items} "
+                f"omitted_edges={r.omitted_edges}"
+            )
+        print(f"determinism_hash={r.determinism_hash}")
+        if r.evicted:
+            print(f"evicted_by_reason={r.evicted_by_reason()}")
+            for ev in r.evicted:
+                preview = f' "{ev.content}"' if ev.content else ""
+                print(
+                    f"  - {ev.node_id} ({ev.branch}) [{ev.reason.value}] "
+                    f"cost={ev.token_cost} score={ev.score:.4f} {ev.detail}{preview}"
+                )
 
 
 def _print_json(data: Any) -> None:
@@ -487,6 +662,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     args.query,
                     max_tokens=args.max_tokens,
                     branch=args.branch,
+                    project=args.project,
                     as_of=args.as_of,
                     recorded_as_of=args.recorded_as_of,
                     include_causal_deps=not args.no_causal_deps,
@@ -498,34 +674,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if args.json:
                     _print_json(bundle.to_dict())
                 else:
-                    if bundle.text:
-                        print(bundle.text)
-                    else:
-                        print("(empty context bundle)")
-                    if args.receipt:
-                        r = bundle.receipt
-                        print("\n--- Provenance Receipt ---")
-                        print(
-                            f"branch={r.branch} tokens={r.used_tokens}/{r.max_tokens} "
-                            f"(rendered={r.rendered_tokens}, content={r.content_tokens}, "
-                            f"budget_mode={r.budget_mode}, tokenizer={r.tokenizer_name}/{r.tokenizer_mode}) "
-                            f"included={len(r.included)} evicted={len(r.evicted)} "
-                            f"packing={r.packing} compile_ms={r.compile_ms:.2f}"
-                        )
-                        if r.omitted_edges or r.trimmed_items:
-                            print(
-                                f"post_render_adjustments: trimmed_items={r.trimmed_items} "
-                                f"omitted_edges={r.omitted_edges}"
-                            )
-                        print(f"determinism_hash={r.determinism_hash}")
-                        if r.evicted:
-                            print(f"evicted_by_reason={r.evicted_by_reason()}")
-                            for ev in r.evicted:
-                                preview = f' "{ev.content}"' if ev.content else ""
-                                print(
-                                    f"  - {ev.node_id} ({ev.branch}) [{ev.reason.value}] "
-                                    f"cost={ev.token_cost} score={ev.score:.4f} {ev.detail}{preview}"
-                                )
+                    _print_bundle_human(bundle, show_receipt=args.receipt)
                 return 0
 
             if args.command == "explain":
@@ -573,6 +722,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     args.target,
                     max_tokens=args.max_tokens,
                     branch=args.branch,
+                    project=args.project,
                     as_of=args.as_of,
                     recorded_as_of=args.recorded_as_of,
                     include_causal_deps=not args.no_causal_deps,
@@ -726,7 +876,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 else:
                     print(
                         f"db={st.db_path} schema=v{st.schema_version} branch={st.current_branch} "
-                        f"branches={st.branch_count} snapshots={st.snapshot_count}"
+                        f"branches={st.branch_count} snapshots={st.snapshot_count} "
+                        f"checkpoints={st.checkpoint_count}"
                     )
                     print(
                         f"nodes={st.total_nodes} (active={st.active_nodes}, "
@@ -734,6 +885,200 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"edges={st.total_edges}"
                     )
                     print(f"by_layer={st.nodes_by_layer} by_edge_type={st.edges_by_type}")
+                return 0
+
+            if args.command == "remember":
+                node = mem.remember(
+                    args.content,
+                    project=args.project,
+                    scope=args.scope,
+                    kind=args.kind,
+                    layer=args.layer,
+                    branch=args.branch,
+                    subject=args.subject,
+                    predicate=args.predicate,
+                    value=args.value,
+                    confidence=args.confidence,
+                    pinned=args.pin,
+                    agent=args.agent,
+                    source=args.source,
+                    files=args.files,
+                    tags=args.tag,
+                    valid_from=args.valid_from,
+                    recorded_at=args.recorded_at,
+                    node_id=args.node_id,
+                    caused_by=args.caused_by,
+                    derived_from=args.derived_from,
+                    supports=args.supports,
+                    auto_supersede=not args.no_supersede,
+                )
+                if args.json:
+                    _print_json(node.to_dict())
+                else:
+                    proj_part = f" project={args.project}" if args.project else ""
+                    kind_part = f" kind={args.kind}" if args.kind else ""
+                    print(
+                        f"Remembered {node.node_id} [{node.layer.value}] "
+                        f"branch={node.branch}{proj_part}{kind_part} tokens={node.token_count}"
+                    )
+                return 0
+
+            if args.command == "recall":
+                bundle = mem.recall(
+                    args.query,
+                    project=args.project,
+                    max_tokens=args.max_tokens,
+                    branch=args.branch,
+                    as_of=args.as_of,
+                    recorded_as_of=args.recorded_as_of,
+                    include_causal_deps=not args.no_causal_deps,
+                    min_score=args.min_score,
+                    layers=args.layer,
+                    packing=args.packing,
+                    budget_mode=args.budget_mode,
+                )
+                if args.json:
+                    _print_json(bundle.to_dict())
+                else:
+                    _print_bundle_human(bundle, show_receipt=args.receipt)
+                return 0
+
+            if args.command == "forget":
+                res = mem.forget(
+                    node_id=args.node_id,
+                    subject=args.subject,
+                    predicate=args.predicate,
+                    branch=args.branch,
+                    hard=args.hard,
+                    force=args.force,
+                    reason=args.reason,
+                    as_of=args.as_of,
+                )
+                if args.json:
+                    _print_json(res.to_dict())
+                else:
+                    print(
+                        f"Forget ({res.mode}) on '{res.branch}': "
+                        f"affected={len(res.affected_nodes)} "
+                        f"preserved={len(res.preserved_nodes)} "
+                        f"deleted_edges={res.deleted_edges}"
+                    )
+                    if res.affected_nodes:
+                        print(f"  affected_nodes: {', '.join(res.affected_nodes)}")
+                    if res.preserved_nodes:
+                        print(f"  preserved_nodes (protected): {', '.join(res.preserved_nodes)}")
+                return 0
+
+            if args.command == "checkpoint":
+                if args.list_mode:
+                    chks = mem.list_checkpoints(
+                        project=args.project or None,
+                        branch=args.branch,
+                        limit=args.limit,
+                    )
+                    if args.json:
+                        _print_json([c.to_dict() for c in chks])
+                    else:
+                        if not chks:
+                            print("(no checkpoints)")
+                        for c in chks:
+                            proj = c.project or "default"
+                            ag = f" agent={c.agent}" if c.agent else ""
+                            print(
+                                f"{c.checkpoint_id}  project={proj}  branch={c.branch}{ag}  "
+                                f"at={format_timestamp(c.created_at)}  goal={c.goal!r}"
+                            )
+                    return 0
+                chk = mem.checkpoint(
+                    project=args.project,
+                    goal=args.goal,
+                    completed_tasks=args.completed,
+                    pending_tasks=args.pending,
+                    known_issues=args.issue,
+                    failed_attempts=args.failed,
+                    relevant_files=args.files,
+                    next_steps=args.next_step,
+                    summary=args.summary,
+                    agent=args.agent,
+                    branch=args.branch,
+                    created_at=args.created_at,
+                    checkpoint_id=args.checkpoint_id,
+                    record_node=not args.no_node,
+                )
+                if args.json:
+                    _print_json(chk.to_dict())
+                else:
+                    proj = chk.project or "default"
+                    print(
+                        f"Saved checkpoint {chk.checkpoint_id} project={proj} branch={chk.branch} "
+                        f"(completed={len(chk.completed_tasks)}, pending={len(chk.pending_tasks)}, "
+                        f"issues={len(chk.known_issues)}, next_steps={len(chk.next_steps)})"
+                    )
+                return 0
+
+            if args.command == "handoff":
+                pkt = mem.handoff(
+                    project=args.project,
+                    branch=args.branch,
+                    from_agent=args.from_agent,
+                    to_agent=args.to_agent,
+                    checkpoint_id=args.checkpoint_id,
+                    max_tokens=args.max_tokens,
+                    as_of=args.as_of,
+                    budget_mode=args.budget_mode,
+                    output_format=args.output_format,
+                )
+                if args.json:
+                    _print_json(pkt.to_dict())
+                else:
+                    print(pkt.text if pkt.text else "(empty handoff packet)")
+                return 0
+
+            if args.command == "resume":
+                rpkt = mem.resume(
+                    project=args.project,
+                    query=args.query,
+                    branch=args.branch,
+                    agent=args.agent,
+                    checkpoint_id=args.checkpoint_id,
+                    max_tokens=args.max_tokens,
+                    as_of=args.as_of,
+                    budget_mode=args.budget_mode,
+                    packing=args.packing,
+                    output_format=args.output_format,
+                )
+                if args.json:
+                    _print_json(rpkt.to_dict())
+                else:
+                    print(rpkt.text if rpkt.text else "(empty resume packet)")
+                    if args.receipt:
+                        r = rpkt.context_bundle.receipt
+                        print("\n--- Resume Budget & Context Receipt ---")
+                        print(
+                            f"project={rpkt.project or 'default'} branch={rpkt.branch} "
+                            f"total_tokens={rpkt.used_tokens}/{rpkt.max_tokens} "
+                            f"(handoff={rpkt.handoff.used_tokens}, context={rpkt.context_bundle.used_tokens}, "
+                            f"budget_mode={rpkt.budget_mode}, tokenizer={rpkt.tokenizer_name}/{rpkt.tokenizer_mode})"
+                        )
+                        print(f"resume_determinism_hash={rpkt.determinism_hash}")
+                        print(
+                            f"context_included={len(r.included)} context_evicted={len(r.evicted)} "
+                            f"evicted_by_reason={r.evicted_by_reason()}"
+                        )
+                return 0
+
+            if args.command == "history":
+                hist = mem.history(
+                    args.subject,
+                    predicate=args.predicate,
+                    branch=args.branch,
+                    as_of=args.as_of,
+                    limit=args.limit,
+                )
+                if args.json:
+                    _print_json(hist.to_dict())
+                else:
+                    print(hist.format_text())
                 return 0
 
     except MergeConflictError as exc:

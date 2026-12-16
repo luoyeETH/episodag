@@ -84,6 +84,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Task or retrieval query."},
+                    "project": {"type": "string", "description": "Optional project filter (keeps global preferences)."},
                     "max_tokens": {"type": "integer", "minimum": 0, "default": 1024},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"], "description": "Bi-temporal valid-time instant."},
@@ -117,6 +118,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "node_id": {"type": "string", "description": "Target memory node ID for causal lineage."},
                     "query": {"type": "string", "description": "Natural-language query for retrieval explanation."},
+                    "project": {"type": "string", "description": "Optional project filter for query explanation."},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"]},
                     "recorded_as_of": {"type": ["string", "number"]},
@@ -184,12 +186,234 @@ def _tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "memory_stats",
-            "description": "Return storage, schema, branch, layer, edge, and snapshot telemetry.",
+            "description": "Return storage, schema, branch, layer, edge, checkpoint, and snapshot telemetry.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "branch": {"type": "string"},
                 },
+            },
+        },
+        # ---- Streamlined v0.6.0 cross-agent workflow tools ----
+        {
+            "name": "remember",
+            "description": (
+                "Save a memory with ergonomic layer inference, project/scope routing, "
+                "causal lineage links, and provenance metadata."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "Memory text content."},
+                    "project": {"type": "string", "description": "Project identifier (e.g. 'my-app')."},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                        "description": "Optional scope label (auto-inferred when omitted).",
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": (
+                            "Optional semantic role: decision, preference, issue, bug, failure, "
+                            "failed_attempt, completed_task, pending_task, next_step, fact, episode."
+                        ),
+                    },
+                    "layer": {
+                        "type": "string",
+                        "enum": ["working", "episodic", "semantic"],
+                        "description": "Optional explicit layer (auto-inferred from kind/subject when omitted).",
+                    },
+                    "branch": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "predicate": {"type": "string"},
+                    "value": {"type": "string"},
+                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0},
+                    "pinned": {"type": "boolean", "default": False},
+                    "agent": {"type": "string", "description": "Originating agent/model (e.g. 'claude-code')."},
+                    "source": {"type": "string", "description": "Provenance source label."},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "valid_from": {"type": ["string", "number"]},
+                    "recorded_at": {"type": ["string", "number"]},
+                    "caused_by": {"type": "array", "items": {"type": "string"}},
+                    "derived_from": {"type": "array", "items": {"type": "string"}},
+                    "supports": {"type": "array", "items": {"type": "string"}},
+                    "auto_supersede": {"type": "boolean", "default": True},
+                    "node_id": {"type": "string"},
+                    "metadata": {"type": "object"},
+                },
+                "required": ["content"],
+            },
+        },
+        {
+            "name": "recall",
+            "description": (
+                "Retrieve and compile a deterministic token-bounded context bundle for a query, "
+                "optionally scoped to a project while preserving global durable preferences."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Task or retrieval query."},
+                    "project": {"type": "string", "description": "Optional project filter."},
+                    "max_tokens": {"type": "integer", "minimum": 0, "default": 1024},
+                    "branch": {"type": "string"},
+                    "as_of": {"type": ["string", "number"]},
+                    "recorded_as_of": {"type": ["string", "number"]},
+                    "include_causal_deps": {"type": "boolean", "default": True},
+                    "max_causal_depth": {"type": "integer", "minimum": 0, "default": 2},
+                    "min_score": {"type": "number", "minimum": 0.0, "default": 0.0},
+                    "layers": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["working", "episodic", "semantic"]},
+                    },
+                    "packing": {"type": "string", "enum": ["knapsack", "greedy"], "default": "knapsack"},
+                    "budget_mode": {"type": "string", "enum": ["exact", "estimated"], "default": "exact"},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "forget",
+            "description": (
+                "Safely soft-close (default, audit-preserving) or hard-prune targeted memory node(s) "
+                "by node_id or subject while protecting pinned invariants and causal ancestors."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string", "description": "Target memory node ID."},
+                    "subject": {"type": "string", "description": "Target belief subject key."},
+                    "predicate": {"type": "string", "description": "Optional predicate filter with subject."},
+                    "branch": {"type": "string"},
+                    "hard": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Permanently delete instead of soft-closing with valid_to.",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Override pinned and causal-ancestor safety guards.",
+                    },
+                    "reason": {"type": "string", "description": "Optional audit reason for forgetting."},
+                    "as_of": {"type": ["string", "number"]},
+                },
+            },
+        },
+        {
+            "name": "checkpoint",
+            "description": (
+                "Snapshot current working goal, completed/pending tasks, known issues, "
+                "failed attempts, relevant files, and next steps for cross-agent continuity."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Project name (e.g. 'my-app')."},
+                    "goal": {"type": "string", "description": "Current working goal."},
+                    "completed_tasks": {"type": "array", "items": {"type": "string"}},
+                    "pending_tasks": {"type": "array", "items": {"type": "string"}},
+                    "known_issues": {"type": "array", "items": {"type": "string"}},
+                    "failed_attempts": {"type": "array", "items": {"type": "string"}},
+                    "relevant_files": {"type": "array", "items": {"type": "string"}},
+                    "next_steps": {"type": "array", "items": {"type": "string"}},
+                    "summary": {"type": "string", "description": "Optional concise session summary."},
+                    "agent": {"type": "string", "description": "Originating agent (e.g. 'claude-code')."},
+                    "branch": {"type": "string"},
+                    "created_at": {"type": ["string", "number"]},
+                    "checkpoint_id": {"type": "string"},
+                    "record_node": {"type": "boolean", "default": True},
+                    "metadata": {"type": "object"},
+                },
+            },
+        },
+        {
+            "name": "handoff",
+            "description": (
+                "Generate a deterministic, strictly token-bounded cross-agent handoff dossier "
+                "(goal, tasks, architecture decisions with causal rationales, issues, failed attempts, files, next steps)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Project name (e.g. 'my-app')."},
+                    "branch": {"type": "string"},
+                    "from_agent": {"type": "string", "description": "Outgoing agent name."},
+                    "to_agent": {"type": "string", "description": "Incoming agent name."},
+                    "checkpoint_id": {"type": "string", "description": "Optional specific checkpoint ID."},
+                    "max_tokens": {"type": "integer", "minimum": 0, "default": 1024},
+                    "as_of": {"type": ["string", "number"]},
+                    "budget_mode": {"type": "string", "enum": ["exact", "estimated"], "default": "exact"},
+                    "format": {"type": "string", "enum": ["yaml", "markdown"], "default": "yaml"},
+                },
+            },
+        },
+        {
+            "name": "resume",
+            "description": (
+                "Restore the latest checkpoint + structured handoff + relevant durable project/global context "
+                "under a single strict max_tokens ceiling for a continuing agent."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Project name (e.g. 'my-app')."},
+                    "query": {"type": "string", "description": "Optional focus query for additional context."},
+                    "agent": {"type": "string", "description": "Resuming agent name (e.g. 'codex')."},
+                    "branch": {"type": "string"},
+                    "checkpoint_id": {"type": "string"},
+                    "max_tokens": {"type": "integer", "minimum": 0, "default": 1024},
+                    "as_of": {"type": ["string", "number"]},
+                    "budget_mode": {"type": "string", "enum": ["exact", "estimated"], "default": "exact"},
+                    "packing": {"type": "string", "enum": ["knapsack", "greedy"], "default": "knapsack"},
+                    "format": {"type": "string", "enum": ["yaml", "markdown"], "default": "yaml"},
+                },
+            },
+        },
+        {
+            "name": "explain",
+            "description": (
+                "Explain why memories were selected/excluded for a natural-language query (via query) "
+                "or trace a memory node's causal lineage (via node_id)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string"},
+                    "query": {"type": "string"},
+                    "project": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "as_of": {"type": ["string", "number"]},
+                    "recorded_as_of": {"type": ["string", "number"]},
+                    "max_depth": {"type": "integer", "minimum": 1, "default": 12},
+                    "max_tokens": {"type": "integer", "minimum": 0, "default": 2048},
+                    "packing": {"type": "string", "enum": ["knapsack", "greedy"], "default": "knapsack"},
+                    "budget_mode": {"type": "string", "enum": ["exact", "estimated"], "default": "exact"},
+                    "min_score": {"type": "number", "minimum": 0.0, "default": 0.0},
+                    "include_causal_deps": {"type": "boolean", "default": True},
+                    "layers": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["working", "episodic", "semantic"]},
+                    },
+                },
+            },
+        },
+        {
+            "name": "history",
+            "description": (
+                "Inspect chronological bi-temporal belief evolution and supersession history for a subject."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject": {"type": "string", "description": "Subject key (e.g. 'my-app.storage')."},
+                    "predicate": {"type": "string", "description": "Optional predicate filter."},
+                    "branch": {"type": "string"},
+                    "as_of": {"type": ["string", "number"]},
+                    "limit": {"type": "integer", "minimum": 1},
+                },
+                "required": ["subject"],
             },
         },
     ]
@@ -337,6 +561,7 @@ class MCPServer:
                 query,
                 max_tokens=int(args.get("max_tokens", 1024)),
                 branch=self._branch(args),
+                project=args.get("project"),
                 as_of=args.get("as_of"),
                 recorded_as_of=args.get("recorded_as_of"),
                 include_causal_deps=bool(args.get("include_causal_deps", True)),
@@ -348,7 +573,7 @@ class MCPServer:
             )
             return bundle.to_dict()
 
-        if name == "memory_explain":
+        if name in ("memory_explain", "explain"):
             node_id = args.get("node_id")
             query = args.get("query")
             if node_id is not None and str(node_id).strip():
@@ -364,6 +589,7 @@ class MCPServer:
                     str(query),
                     max_tokens=int(args.get("max_tokens", 2048)),
                     branch=self._branch(args),
+                    project=args.get("project"),
                     as_of=args.get("as_of"),
                     recorded_as_of=args.get("recorded_as_of"),
                     include_causal_deps=bool(args.get("include_causal_deps", True)),
@@ -373,7 +599,7 @@ class MCPServer:
                     budget_mode=args.get("budget_mode", "exact"),
                 )
                 return qexp.to_dict()
-            raise ValueError("memory_explain requires either 'node_id' or 'query'")
+            raise ValueError(f"{name} requires either 'node_id' or 'query'")
 
         if name == "memory_branch":
             action = str(args.get("action", "")).strip()
@@ -423,6 +649,130 @@ class MCPServer:
         if name == "memory_stats":
             stats = self._memory.stats(branch=self._branch(args))
             return stats.to_dict()
+
+        if name == "remember":
+            content = args.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("'content' must be a non-empty string")
+            node = self._memory.remember(
+                content,
+                project=str(args.get("project", "")),
+                scope=str(args.get("scope", "")),
+                kind=str(args.get("kind", "")),
+                layer=args.get("layer"),
+                branch=self._branch(args),
+                subject=str(args.get("subject", "")),
+                predicate=str(args.get("predicate", "")),
+                value=str(args.get("value", "")),
+                confidence=float(args.get("confidence", 1.0)),
+                pinned=bool(args.get("pinned", False)),
+                agent=str(args.get("agent", "")),
+                source=str(args.get("source", "")),
+                files=tuple(args.get("files") or ()),
+                tags=tuple(args.get("tags") or ()),
+                valid_from=args.get("valid_from"),
+                recorded_at=args.get("recorded_at"),
+                node_id=args.get("node_id"),
+                caused_by=tuple(args.get("caused_by") or ()),
+                derived_from=tuple(args.get("derived_from") or ()),
+                supports=tuple(args.get("supports") or ()),
+                auto_supersede=bool(args.get("auto_supersede", True)),
+                metadata=dict(args.get("metadata", {})) if args.get("metadata") else None,
+            )
+            return {"node": node.to_dict()}
+
+        if name == "recall":
+            query = str(args.get("query", ""))
+            bundle = self._memory.recall(
+                query,
+                project=args.get("project"),
+                max_tokens=int(args.get("max_tokens", 1024)),
+                branch=self._branch(args),
+                as_of=args.get("as_of"),
+                recorded_as_of=args.get("recorded_as_of"),
+                include_causal_deps=bool(args.get("include_causal_deps", True)),
+                max_causal_depth=int(args.get("max_causal_depth", 2)),
+                min_score=float(args.get("min_score", 0.0)),
+                layers=args.get("layers"),
+                packing=args.get("packing", "knapsack"),
+                budget_mode=args.get("budget_mode", "exact"),
+            )
+            return bundle.to_dict()
+
+        if name == "forget":
+            res = self._memory.forget(
+                node_id=args.get("node_id"),
+                subject=args.get("subject"),
+                predicate=args.get("predicate"),
+                branch=self._branch(args),
+                hard=bool(args.get("hard", False)),
+                force=bool(args.get("force", False)),
+                reason=str(args.get("reason", "")),
+                as_of=args.get("as_of"),
+            )
+            return res.to_dict()
+
+        if name == "checkpoint":
+            chk = self._memory.checkpoint(
+                project=str(args.get("project", "")),
+                goal=str(args.get("goal", "")),
+                completed_tasks=tuple(args.get("completed_tasks") or ()),
+                pending_tasks=tuple(args.get("pending_tasks") or ()),
+                known_issues=tuple(args.get("known_issues") or ()),
+                failed_attempts=tuple(args.get("failed_attempts") or ()),
+                relevant_files=tuple(args.get("relevant_files") or ()),
+                next_steps=tuple(args.get("next_steps") or ()),
+                summary=str(args.get("summary", "")),
+                agent=str(args.get("agent", "")),
+                branch=self._branch(args),
+                created_at=args.get("created_at"),
+                checkpoint_id=args.get("checkpoint_id"),
+                metadata=dict(args.get("metadata", {})) if args.get("metadata") else None,
+                record_node=bool(args.get("record_node", True)),
+            )
+            return {"checkpoint": chk.to_dict()}
+
+        if name == "handoff":
+            pkt = self._memory.handoff(
+                project=str(args.get("project", "")),
+                branch=self._branch(args),
+                from_agent=str(args.get("from_agent", "")),
+                to_agent=str(args.get("to_agent", "")),
+                checkpoint_id=args.get("checkpoint_id"),
+                max_tokens=int(args.get("max_tokens", 1024)),
+                as_of=args.get("as_of"),
+                budget_mode=args.get("budget_mode", "exact"),
+                output_format=args.get("format", "yaml"),
+            )
+            return pkt.to_dict()
+
+        if name == "resume":
+            rpkt = self._memory.resume(
+                project=str(args.get("project", "")),
+                query=str(args.get("query", "")),
+                branch=self._branch(args),
+                agent=str(args.get("agent", "")),
+                checkpoint_id=args.get("checkpoint_id"),
+                max_tokens=int(args.get("max_tokens", 1024)),
+                as_of=args.get("as_of"),
+                budget_mode=args.get("budget_mode", "exact"),
+                packing=args.get("packing", "knapsack"),
+                output_format=args.get("format", "yaml"),
+            )
+            return rpkt.to_dict()
+
+        if name == "history":
+            subject = args.get("subject")
+            if not isinstance(subject, str) or not subject.strip():
+                raise ValueError("history requires a non-empty 'subject'")
+            hist = self._memory.history(
+                subject,
+                predicate=args.get("predicate"),
+                branch=self._branch(args),
+                as_of=args.get("as_of"),
+                limit=int(args["limit"]) if args.get("limit") is not None else None,
+            )
+            return hist.to_dict()
 
         raise ValueError(f"Unknown tool: {name!r}")
 
