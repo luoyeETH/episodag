@@ -21,8 +21,8 @@ Every release from `v0.5.0` through `v1.0.0` adheres to three non-negotiable con
 | --- | --- | --- | --- |
 | **`v0.5.0`** | **Shipped** | Core reliability, strict rendered token budgets, CJK support, query `explain` & retrieval evaluation suite | Completed |
 | **`v0.6.0`** | **Shipped** | Cross-agent shared memory & structured `checkpoint` / `handoff` / `resume` + streamlined CLI/MCP workflows | Completed |
-| **`v0.7.0`** | **Next** | Memory lifecycle, 4-level scopes (`global`/`workspace`/`project`/`session`) & trust provenance | 2–3 weeks |
-| **`v0.8.0`** | Planned | Local visual management UI (`episodag dashboard`) | 2–3 weeks |
+| **`v0.7.0`** | **Shipped** | Memory lifecycle, 4-level scopes (`global`/`workspace`/`project`/`session`), trust provenance & pluggable extractors | Completed |
+| **`v0.8.0`** | **Next** | Local visual management UI (`episodag dashboard`) | 2–3 weeks |
 | **`v0.9.0`** | Planned | Data migration, export/import, backup & portable sync | 3–4 weeks |
 | **`v1.0.0`** | Planned | Stable Python/CLI/MCP APIs, adapter plugin ecosystem & GA release | Feedback-driven |
 
@@ -164,7 +164,8 @@ Give developers a 10-second visual window into what their agents remember via a 
 - [x] Build the reproducible memory quality evaluation benchmark (`Recall@K`, temporal/contradiction accuracy, baselines) — *shipped in `v0.5.0`*.
 - [x] Implement `checkpoint`, `handoff`, `resume`, `remember`, `recall`, `forget`, and `history` across CLI, SDK, and MCP Server (Schema `v4`) — *shipped in `v0.6.0`*.
 - [x] Publish an end-to-end Claude Code → Codex handoff demo showing live session continuity (`examples/05_claude_to_codex_handoff.py`) — *shipped in `v0.6.0`*.
-- [ ] Add first-class `global`, `workspace`, `project`, and `session` hierarchical scope precedence & source-trust supersession guardrails (Schema `v5` — `v0.7.0`).
+- [x] Add first-class `global`, `workspace`, `project`, and `session` hierarchical scope precedence, source-trust supersession guardrails, `verify()` / `conflicts()`, and pluggable `MemoryExtractor` plugins (Schema `v5`) — *shipped in `v0.7.0`*.
+- [ ] Build the local-only visual management UI (`episodag dashboard` — `v0.8.0`).
 
 ---
 

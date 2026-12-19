@@ -68,7 +68,7 @@ Most agent memory layers treat memory as a flat vector bucket or require cloud A
 - **Built-In Zero-Dep MCP Server**: Mount directly into Claude Code, Codex, or Cursor via `episodag serve-mcp` over `stdio` JSON-RPC 2.0 (supporting both newline-delimited JSON and `Content-Length` framing).
 - **Pure Stdlib Core, Optional Adapters**: Zero third-party runtime dependencies in the core package; exact tokenizers (e.g., `tiktoken`), neural embeddings, and future extractors plug in via minimal PEP 544 protocols or optional extras without forcing cloud lock-in.
 
-> **Honest status (`v0.6.0`):** Core local storage (Schema v4 with CJK FTS5 indexing & branch-scoped checkpoints), causal DAG, bi-temporal belief revision, branching/merging, **strict post-render token-budget compilation** (`exact` vs. `estimated` modes), query-level & node-level `explain`, **first-class cross-agent `checkpoint` / `handoff` / `resume` continuity**, streamlined CLI & 15-tool MCP server (`remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `explain`, `history` + backward-compatible `memory_*`), and reproducible quality & 10k-node benchmarks ship today. Full 4-level hierarchical scope precedence (`global`/`workspace`/`project`/`session`), source-trust supersession guardrails, and the local web dashboard are tracked openly on the [Roadmap](./docs/roadmap.md) and [Known Limitations](./docs/limitations.md).
+> **Honest status (`v0.7.0`):** Core local storage (Schema v5 with CJK FTS5 indexing, branch-scoped checkpoints, 4-level scopes & trust provenance), causal DAG, bi-temporal belief revision, **4-level hierarchical scope overrides (`session > project > workspace > global`)**, **source-trust anti-poisoning guardrails (`explicit_user_statement` > `agent_inferred` > `external_document`)**, **pluggable offline `MemoryExtractor` plugins**, branching/merging, **strict post-render token-budget compilation** (`exact` vs. `estimated` modes), query-level & node-level `explain`, **first-class cross-agent `checkpoint` / `handoff` / `resume` continuity**, streamlined CLI & 18-tool MCP server, and reproducible quality & 10k-node benchmarks ship today. The local web dashboard (`episodag dashboard`) and portable export/sync recipes are tracked openly on the [Roadmap](./docs/roadmap.md) and [Known Limitations](./docs/limitations.md).
 
 ---
 
@@ -138,20 +138,23 @@ Or without a global install:
 }
 ```
 
-#### Exposed MCP Tools (`v0.6.0`)
+#### Exposed MCP Tools (`v0.7.0`)
 
-**Streamlined Cross-Agent Workflow Tools**
+**Streamlined Cross-Agent & Lifecycle Tools**
 
 | Tool | Purpose |
 | --- | --- |
-| `remember` | Save a memory with ergonomic layer inference, `project`/`scope` routing, causal links, and agent provenance |
-| `recall` | Retrieve and compile a strict token-bounded context bundle (with optional `project` isolation) |
+| `remember` | Save a memory with ergonomic layer/type inference, 4-level scope (`global`/`workspace`/`project`/`session`), causal links, and trust source |
+| `recall` | Retrieve and compile a strict token-bounded context bundle with hierarchical scope override (`SCOPE_OVERRIDDEN`) & trust guardrails (`TRUST_BLOCKED`) |
 | `forget` | Safely soft-close (audit-preserving default) or hard-prune memories while protecting pinned invariants and causal ancestors |
 | `checkpoint` | Snapshot current working goal, completed/pending tasks, known issues, failed attempts, files, and next steps |
 | `handoff` | Generate a deterministic, token-bounded cross-agent handoff dossier (`yaml` or `markdown`) with causal rationales |
 | `resume` | Restore the latest checkpoint + structured handoff + compiled durable project/global context in one call |
 | `explain` | Explain *why* memories were selected/excluded for a natural-language `query`, or trace a `node_id`'s causal lineage |
-| `history` | Inspect chronological bi-temporal belief evolution (`active`, `superseded`, `forgotten`, `not_yet_valid`) for a subject |
+| `history` | Inspect chronological bi-temporal belief evolution (`active`, `superseded`, `forgotten`, `not_yet_valid`) for a subject & optional scope |
+| `verify` | Refresh `last_verified` temporal freshness and optionally update `confidence` or promote source trust (`agent_inferred` → `explicit_user_statement`) |
+| `conflicts` | List unresolved active belief contradictions, including untrusted writes blocked by `source_trust_guardrail` |
+| `extract` | Distill structured memories from a raw transcript via the offline `MemoryExtractor` plugin (`dry_run` + trust-guardrail enforcement) |
 
 **Backward-Compatible Low-Level Primitives (`memory_*`)**
 
@@ -236,7 +239,7 @@ with Episodag("agent_memory.db") as mem:
 
 ```bash
 $ episodag init --db agent.db
-Initialized episodag store at agent.db (schema v4, branch=main)
+Initialized episodag store at agent.db (schema v5, branch=main)
 
 # Streamlined cross-agent handoff workflow (v0.6.0):
 $ episodag remember "Use single-file SQLite WAL + FTS5 for offline portability." \
@@ -317,7 +320,7 @@ excluded:
     detail: superseded_by=sem_60890236cb82aa7c
 ```
 
-Available CLI commands: `remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `history`, `explain` (supports both natural-language queries and `node_id`), `init`, `ingest`, `link`, `compile`, `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
+Available CLI commands: `remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `history`, `verify`, `conflicts`, `extract`, `explain` (supports both natural-language queries and `node_id`), `init`, `ingest`, `link`, `compile`, `branch` (`list`, `fork`, `checkout`, `snapshot`, `snapshots`, `rollback`, `delete`), `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo`. Every command supports `--json` and returns non-zero exit codes on `CycleError` or `MergeConflictError`.
 
 ---
 
@@ -330,7 +333,7 @@ Available CLI commands: `remember`, `recall`, `forget`, `checkpoint`, `handoff`,
 | [ADR 002: Why a Causal DAG](./docs/design-decisions/002-why-causal-dag.md) | Cycle-enforced provenance edges, `explain()`, causal dependency pulling, and safe GC |
 | [ADR 003: Token Budget Strategy](./docs/design-decisions/003-token-budget-strategy.md) | 0/1 knapsack DP, pluggable tokenizers, audit of `v0.4.2` content-only counting, and `v0.5.0` exact rendered budgets |
 | [ADR 004: Memory Supersession](./docs/design-decisions/004-memory-supersession.md) | Bi-temporal belief revision, non-destructive history, preference drift, and scoped exceptions |
-| [Known Limitations & Non-Goals](./docs/limitations.md) | Candid catalog of current `v0.6.0` blind spots, scaling boundaries, and what we intentionally will not build |
+| [Known Limitations & Non-Goals](./docs/limitations.md) | Candid catalog of current `v0.7.0` blind spots, scaling boundaries, and what we intentionally will not build |
 | [Roadmap (`v0.5.0` → `v1.0.0`)](./docs/roadmap.md) | Version milestones from strict token budgets & cross-agent handoff through scopes and local dashboard |
 | [Benchmarks & Evaluation Plan](./docs/benchmarks/README.md) | Reproducible 10k-node systems benchmark + retrieval/temporal accuracy evaluation suite |
 | [Case Study: Claude Code → Codex Handoff](./docs/case-studies/claude-code-to-codex-handoff.md) | Live cross-model continuity walkthrough using `v0.6.0` `remember` / `checkpoint` / `handoff` / `resume` |
@@ -343,8 +346,8 @@ Available CLI commands: `remember`, `recall`, `forget`, `checkpoint`, `handoff`,
 | --- | --- | --- |
 | **`v0.5.0`** | **Shipped** | Strict post-render token budget enforcement (`exact` / `estimated`), CJK FTS5 + TF-IDF indexing (Schema v3), query-level `explain`, and reproducible memory quality benchmarks |
 | **`v0.6.0`** | **Shipped** | First-class cross-agent handoff (`checkpoint`, `handoff`, `resume`), Schema v4 branch-scoped checkpoints, streamlined CLI & MCP tools (`remember`, `recall`, `forget`, `history`, `explain`), and live Claude Code → Codex demo |
-| **`v0.7.0`** | **Next** | 4-level hierarchical scope precedence (`global`, `workspace`, `project`, `session`), source-trust provenance guardrails (`explicit` vs. `inferred` vs. `external`), and optional auto-extraction |
-| **`v0.8.0`** | Planned | Local web UI (`episodag dashboard`) with interactive Knowledge Graph, Timeline, Branch diff, Playground, and Conflict resolver |
+| **`v0.7.0`** | **Shipped** | Schema v5 4-level hierarchical scopes (`global`/`workspace`/`project`/`session`), source-trust anti-poisoning guardrails (`verify`/`conflicts`), and pluggable offline `MemoryExtractor` plugins (`extract`) |
+| **`v0.8.0`** | **Next** | Local web UI (`episodag dashboard`) with interactive Knowledge Graph, Timeline, Branch diff, Playground, and Conflict resolver |
 | **`v0.9.0`** | Planned | Export/import, migration, snapshot backup, and portable local-first sync |
 | **`v1.0.0`** | Planned | Stable Python/CLI/MCP APIs, adapter plugin ecosystem, and GA release |
 
@@ -392,15 +395,16 @@ Full methodology, dataset details, and `LongMemEval` / `LoCoMo` runner instructi
 ## Examples & Tests
 
 ```bash
-# Run all 37 unit, invariant, rendered-budget, CJK, branching, handoff, CLI, and live MCP tests
+# Run all 43 unit, invariant, rendered-budget, CJK, branching, handoff, scope/trust, CLI, and live MCP tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# Run all 5 end-to-end Python examples
+# Run all 6 end-to-end Python examples
 python3 examples/01_belief_revision_and_explain.py
 python3 examples/02_speculative_branching.py
 python3 examples/03_mcp_stdio_client.py
 python3 examples/04_custom_embedder_hook.py
 python3 examples/05_claude_to_codex_handoff.py
+python3 examples/06_scoped_preferences_and_trust_guardrails.py
 ```
 
 ---

@@ -2,7 +2,7 @@
 
 > **Positioning:** *Switch models. Keep your memory.* — **Git for AI Memory.**
 >
-> This document describes the internal architecture of `episodag` as implemented in `v0.6.0`, along with clearly labeled schema and pipeline extensions planned for `v0.7.0`.
+> This document describes the internal architecture of `episodag` as implemented in `v0.7.0`, along with clearly labeled extensions planned for `v0.8.0`–`v1.0.0`.
 
 ---
 
@@ -64,16 +64,17 @@ flowchart TB
 | Module | Responsibility |
 | --- | --- |
 | `src/episodag/tokenizers.py` | Zero-dependency calibrated `DefaultTokenizer` (`estimated` mode), `CallableTokenizer`, optional lazy-imported `TiktokenTokenizer` (`exact` mode), and `Tokenizer` PEP 544 protocol. |
-| `src/episodag/models.py` | Immutable dataclasses (`MemoryNode`, `CausalEdge`, `ScoreBreakdown`, `ContextBundle`, `ProvenanceReceipt`, `Explanation`, `QueryExplanation`, `Checkpoint`, `HandoffDecision`, `HandoffPacket`, `ResumePacket`, `ForgetResult`, `HistoryEntry`, `SubjectHistory`, `BranchDiff`, `MergeResult`, `GCReport`), deterministic SHA-256 ID/content hashing, and `Embedder` protocol. |
-| `src/episodag/storage.py` | SQLite connection lifecycle, WAL/PRAGMA setup, versioned migrations (`SCHEMA_VERSION = 4` with multilingual CJK `search_terms` FTS5 indexing and branch-scoped `checkpoints`), nested savepoint transactions, external-content FTS5 triggers, bi-temporal queries, and embedding cache CRUD. |
-| `src/episodag/graph.py` | Cycle enforcement on causal lineage edges (`caused_by`, `derived_from`, `supersedes`), deterministic BFS traversal (`ancestors`, `descendants`, `batch_ancestor_distances`, `causal_distances`), `explain(node_id)`, deterministic `beliefs_contradict()`, and history-preserving `supersede_belief()` / `reconcile_belief()`. |
-| `src/episodag/scoring.py` | Zero-dependency `TfidfCosineScorer` and multiplicative `HybridScorer` blending SQLite FTS5 BM25, TF-IDF cosine, optional cached vector similarity, causal hop proximity, layer-aware temporal decay, confidence, and pin priority. |
-| `src/episodag/compiler.py` | Deterministic `ContextCompiler` orchestrating candidate collection, cross-branch, project-scope (`SCOPE_EXCLUDED`), and bi-temporal eviction auditing, pinned allocation, 0/1 knapsack DP / greedy packing, causal prerequisite pulling, strict post-render verification, and SHA-256 `ProvenanceReceipt` generation. |
-| `src/episodag/handoff.py` | Cross-agent continuity engine (`HandoffEngine`) powering `remember`, `recall`, `forget` (soft/hard with pinned & causal-ancestor guards), `checkpoint`, token-bounded `handoff` (`yaml`/`markdown`), single-call `resume`, and bi-temporal `history`. |
-| `src/episodag/branching.py` | `BranchManager` implementing `fork`, `checkout`, `delete_branch`, immutable `snapshot` / atomic `rollback` (preserving nodes, edges, and checkpoints), structural & semantic `diff`, and conflict-aware `merge` (`fail_on_conflict`, `ours`, `theirs`, `latest_timestamp`). |
-| `src/episodag/memory.py` | High-level `Episodag` context-managed facade unifying ingestion, cross-agent handoff workflows, graph queries, compilation, branching, and ancestor-preserving `gc()`. |
-| `src/episodag/mcp_server.py` | Zero-dependency JSON-RPC 2.0 `stdio` MCP server supporting both newline-delimited JSON and `Content-Length` framing, exposing 8 streamlined workflow tools alongside 7 backward-compatible `memory_*` tools. |
-| `src/episodag/cli.py` | `argparse`-based CLI exposing `remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `history`, `explain`, `init`, `ingest`, `link`, `compile`, `branch`, `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo` with `--json` output and deterministic exit codes. |
+| `src/episodag/models.py` | Immutable dataclasses (`MemoryNode`, `CausalEdge`, `MemoryScope`, `MemorySource`, `MemoryType`, `ScopeContext`, `BeliefConflict`, `ExtractedMemory`, `ExtractionReport`, `ScoreBreakdown`, `ContextBundle`, `ProvenanceReceipt`, `Explanation`, `QueryExplanation`, `Checkpoint`, `HandoffDecision`, `HandoffPacket`, `ResumePacket`, `ForgetResult`, `HistoryEntry`, `SubjectHistory`, `BranchDiff`, `MergeResult`, `GCReport`), deterministic SHA-256 ID/content hashing, and `Embedder` protocol. |
+| `src/episodag/storage.py` | SQLite connection lifecycle, WAL/PRAGMA setup, versioned migrations (`SCHEMA_VERSION = 5` with multilingual CJK `search_terms` FTS5 indexing, branch-scoped `checkpoints`, and 4-level scopes + trust provenance columns), nested savepoint transactions, external-content FTS5 triggers, bi-temporal queries, and embedding cache CRUD. |
+| `src/episodag/graph.py` | Cycle enforcement on causal lineage edges (`caused_by`, `derived_from`, `supersedes`), deterministic BFS traversal (`ancestors`, `descendants`, `batch_ancestor_distances`, `causal_distances`), `explain(node_id)`, scope-isolated `beliefs_contradict()`, source-trust-guarded `reconcile_belief()`, and unresolved `list_conflicts()`. |
+| `src/episodag/scoring.py` | Zero-dependency `TfidfCosineScorer` and multiplicative `HybridScorer` blending SQLite FTS5 BM25, TF-IDF cosine, optional cached vector similarity, causal hop proximity, `last_verified`-aware temporal decay, confidence, and pin priority. |
+| `src/episodag/compiler.py` | Deterministic `ContextCompiler` orchestrating candidate collection, cross-branch, 4-level scope (`SCOPE_EXCLUDED` / `SCOPE_OVERRIDDEN`), source-trust (`TRUST_BLOCKED`), and bi-temporal eviction auditing, pinned allocation, 0/1 knapsack DP / greedy packing, causal prerequisite pulling, strict post-render verification, and SHA-256 `ProvenanceReceipt` generation. |
+| `src/episodag/handoff.py` | Cross-agent continuity engine (`HandoffEngine`) powering `remember`, `recall`, `forget` (soft/hard with pinned & causal-ancestor guards), `checkpoint`, token-bounded `handoff` (`yaml`/`markdown`), single-call `resume`, and scoped bi-temporal `history`. |
+| `src/episodag/extractors.py` | PEP 544 `MemoryExtractor` protocol, built-in zero-dependency offline `RuleBasedExtractor` (preserving speaker trust boundaries), and `CallableExtractor` adapter for optional custom or LLM extractors. |
+| `src/episodag/branching.py` | `BranchManager` implementing `fork`, `checkout`, `delete_branch`, immutable `snapshot` / atomic `rollback` (preserving nodes, scopes/provenance, edges, and checkpoints), structural & semantic `diff`, and conflict-aware `merge` (`fail_on_conflict`, `ours`, `theirs`, `latest_timestamp`). |
+| `src/episodag/memory.py` | High-level `Episodag` context-managed facade unifying ingestion, cross-agent handoff workflows, `verify()`, `conflicts()`, `extract_transcript()`, graph queries, compilation, branching, and ancestor-preserving `gc()`. |
+| `src/episodag/mcp_server.py` | Zero-dependency JSON-RPC 2.0 `stdio` MCP server supporting both newline-delimited JSON and `Content-Length` framing, exposing 11 streamlined workflow & lifecycle tools alongside 7 backward-compatible `memory_*` tools (`18` total). |
+| `src/episodag/cli.py` | `argparse`-based CLI exposing `remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `history`, `verify`, `conflicts`, `extract`, `explain`, `init`, `ingest`, `link`, `compile`, `branch`, `diff`, `merge`, `gc`, `stats`, `serve-mcp`, and `demo` with `--json` output and deterministic exit codes. |
 
 ---
 
@@ -105,7 +106,7 @@ Queries at an arbitrary historical point (`as_of`, optional `recorded_as_of`) re
 
 ---
 
-## 4. SQLite Storage & Schema (`v4`)
+## 4. SQLite Storage & Schema (`v5`)
 
 `Storage` configures every SQLite connection with:
 
@@ -122,7 +123,7 @@ Nested transactions use explicit `BEGIN` / `SAVEPOINT sp_N` / `RELEASE` / `ROLLB
 ### Core Tables & Indexes
 
 - **`branches(name PK, parent_branch, forked_at, description)`**: Branch registry seeded with `main`.
-- **`nodes(...)`**: Composite uniqueness on `(branch, node_id)` with `ON DELETE CASCADE` from `branches`, plus composite indexes for temporal range (`(branch, valid_from, valid_to)`), layer/validity (`(branch, layer, valid_to, valid_from)`), belief reconciliation (`(branch, subject, predicate, valid_to)`), pinned scan (`(branch, pinned, valid_to)`), and recent-layer fallback (`(branch, layer, recorded_at DESC)`).
+- **`nodes(...)`** *(Schema `v5`)*: Composite uniqueness on `(branch, node_id)` with `ON DELETE CASCADE` from `branches`, first-class scope & trust provenance columns (`scope`, `scope_id`, `source`, `memory_type`, `last_verified`), and composite indexes for temporal range (`(branch, valid_from, valid_to)`), scope/belief reconciliation (`(branch, scope, scope_id, subject, predicate, valid_to)`), scope validity (`(branch, scope, scope_id, valid_to)`), layer/validity (`(branch, layer, valid_to, valid_from)`), pinned scan (`(branch, pinned, valid_to)`), and recent-layer fallback (`(branch, layer, recorded_at DESC)`).
 - **`edges(...)`**: Composite uniqueness on `(branch, edge_id)` and `(branch, source_id, target_id, edge_type)`, with foreign keys to `nodes(branch, node_id) ON DELETE CASCADE` and outgoing/incoming indexes.
 - **`nodes_fts`**: External-content FTS5 virtual table over `(content, subject, predicate, value, tags_text, search_terms)` (`content='nodes', content_rowid='id', tokenize='porter unicode61'`) synchronized automatically by `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE` triggers. For rows containing CJK characters, `search_terms` stores space-separated character bigrams/unigrams (empty string for ASCII-only rows).
 - **`snapshots` / `snapshot_nodes` / `snapshot_edges` / `snapshot_checkpoints`**: Immutable branch checkpoints for atomic `rollback()` and automatic pre-merge safety snapshots.
@@ -131,7 +132,7 @@ Nested transactions use explicit `BEGIN` / `SAVEPOINT sp_N` / `RELEASE` / `ROLLB
 - **`kv_state(key PK, value)`**: Stores runtime pointers such as `current_branch`.
 - **Views**: `v_active_nodes`, `v_semantic_beliefs`, `v_branch_summary`.
 
-> **Planned Schema `v5` (`v0.7.0`):** Backward-compatible additive migration introducing first-class `scope` (`global`, `workspace`, `project`, `session`), `scope_id`, `source` (`explicit_user_statement`, `agent_inferred`, `external_document`), and `last_verified` columns on `nodes` for hierarchical scope precedence and source-trust supersession guardrails.
+> **Shipped in `v0.7.0` (Schema `v5`):** Additive migration introducing `scope`, `scope_id`, `source`, `memory_type`, and `last_verified` on `nodes` and `snapshot_nodes` with automatic backfill from existing `v1`–`v4` rows.
 
 ---
 
@@ -213,4 +214,4 @@ Edges fall into two structural categories:
 - Negotiates MCP protocol versions (`2024-11-05`, `2025-03-26`, `2025-06-18`).
 - Auto-detects both newline-delimited JSON and LSP-style `Content-Length` framing per message.
 - Returns both human-readable JSON text in `content` and structured payloads in `structuredContent`, mapping `CycleError` and `MergeConflictError` to rich structured tool errors.
-- Exposes 8 streamlined cross-agent workflow tools (`remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `explain`, `history`) alongside 7 backward-compatible low-level primitives (`memory_ingest`, `memory_link`, `memory_compile`, `memory_explain`, `memory_branch`, `memory_diff`, `memory_stats`).
+- Exposes 11 streamlined cross-agent & lifecycle tools (`remember`, `recall`, `forget`, `checkpoint`, `handoff`, `resume`, `explain`, `history`, `verify`, `conflicts`, `extract`) alongside 7 backward-compatible low-level primitives (`memory_ingest`, `memory_link`, `memory_compile`, `memory_explain`, `memory_branch`, `memory_diff`, `memory_stats`).

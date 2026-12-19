@@ -1,8 +1,8 @@
 # ADR 004: Bi-Temporal Belief Supersession & Scoped Preference Evolution
 
-- **Status:** Accepted (`v0.1.0` core) — **Lifecycle & Scope Extensions Planned for `v0.7.0`**
-- **Date:** 2026-11-08 (revisited 2026-12-15)
-- **Applies to:** `src/episodag/graph.py`, `src/episodag/storage.py`, `src/episodag/models.py`
+- **Status:** Accepted & Implemented (`v0.1.0` core + `v0.7.0` 4-Level Scopes & Trust Guardrails)
+- **Date:** 2026-11-08 (completed 2026-12-17 in `v0.7.0`)
+- **Applies to:** `src/episodag/graph.py`, `src/episodag/storage.py`, `src/episodag/models.py`, `src/episodag/compiler.py`, `src/episodag/extractors.py`
 
 ---
 
@@ -38,16 +38,16 @@ When a contradiction is detected and `auto_supersede=True` with `new.valid_from 
 - Two edges are written atomically: `new --supersedes--> old` and `new --contradicts--> old`.
 - Subsequent `compile(..., as_of=now)` excludes the old node and audits it in `ProvenanceReceipt.evicted` with `reason = "superseded"`, while `as_of=<earlier>` time-travel queries still reconstruct the historical state accurately.
 
-### 2. Planned `v0.7.0` Lifecycle, Scope & Trust Extensions
+### 2. Implemented `v0.7.0` Lifecycle, Scope & Trust Extensions
 
 To handle the full Jan–Sep scenario natively without manual subject-naming conventions:
 
-1. **Four first-class scopes** (additive Schema `v3` columns `scope` + `scope_id`):
+1. **Four first-class scopes** (additive Schema `v5` columns `scope` + `scope_id`):
    - `global`: Durable personal preferences and invariants (e.g., default backend language = Go).
    - `workspace`: Shared multi-repo / organization conventions.
-   - `project`: Project-specific architecture, decisions, and overrides (e.g., `project:my-app` overrides language = Python **without** closing the `global` Go belief).
+   - `project`: Project-specific architecture, decisions, and overrides (e.g., `project:legacy-ml` overrides language = Python **without** closing the `global` Go belief).
    - `session`: Ephemeral task-level scratchpad isolated from long-term beliefs.
-   Supersession will reconcile within the **same `(scope, scope_id, subject, predicate)`**, while retrieval merges active context hierarchically (`session > project > workspace > global`).
+   Supersession reconciles within the **same `(scope, scope_id, subject, predicate)`**, while `ContextCompiler` resolves active context hierarchically (`session > project > workspace > global`) and audits shadowed defaults as `EvictionReason.SCOPE_OVERRIDDEN`.
 
 2. **Source trust provenance & verification freshness**:
    ```yaml
@@ -62,7 +62,7 @@ To handle the full Jan–Sep scenario natively without manual subject-naming con
      supersedes: sem_001
      last_verified: 2026-09-01
    ```
-   Separating `explicit_user_statement` from `agent_inferred` and `external_document` prevents low-confidence model guesses or third-party READMEs from silently superseding explicit user preferences.
+   Separating `explicit_user_statement` > `agent_inferred` > `external_document` prevents low-confidence model guesses or third-party READMEs from silently superseding explicit user preferences (auditing blocked writes via `CONTRADICTS` edges with `blocked_by="source_trust_guardrail"`, surfacing them via `conflicts()`, and evicting them in `compile()` as `EvictionReason.TRUST_BLOCKED` until explicitly promoted with `verify()`). See `examples/06_scoped_preferences_and_trust_guardrails.py`.
 
 ## Alternatives Considered
 
@@ -79,5 +79,4 @@ To handle the full Jan–Sep scenario natively without manual subject-naming con
 - Deterministic behavior: identical writes always produce identical supersession states.
 
 ### Trade-Offs
-- In `v0.4.2`, scoped exceptions must be modeled via distinct `subject` namespaces (e.g., `user.lang` vs. `project.my_app.lang`) or separate branches until Schema `v3` scopes ship in `v0.7.0`.
-- Rule-based `beliefs_contradict()` is intentionally conservative on free-form text without structured `(subject, predicate, value)` keys to avoid false-positive supersession.
+- Rule-based `beliefs_contradict()` is intentionally conservative on free-form text without structured `(subject, predicate, value)` keys to avoid false-positive supersession; optional LLM extractors can attach via `MemoryExtractor` / `CallableExtractor` without introducing core dependencies.

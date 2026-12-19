@@ -5,6 +5,23 @@ All notable changes to `episodag` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-17
+
+### Added
+
+- **First-class 4-level scope hierarchy & override precedence (Schema v5)** (`episodag.models`, `episodag.storage`, `episodag.graph`, `episodag.compiler`, `episodag.branching`):
+  - Added automatic `v4 -> v5` SQLite schema migration introducing `scope` (`global`, `workspace`, `project`, `session`), `scope_id`, `source`, `memory_type`, and `last_verified` on `nodes` and `snapshot_nodes` with automatic backfill for existing `v1`–`v4` rows, composite scope indexes, and full `fork` / `snapshot` / `rollback` / `merge` parity.
+  - Scoped semantic belief reconciliation to `(scope, scope_id, subject, predicate)` so project or session exceptions override broader defaults without superseding or closing them (completing the full ADR 004 Jan–Sep timeline natively).
+  - Added `ScopeContext` and hierarchical override resolution (`session > project > workspace > global`) in `ContextCompiler.compile()` with explicit `EvictionReason.SCOPE_OVERRIDDEN` and `EvictionReason.SCOPE_EXCLUDED` receipts.
+- **Source-trust anti-poisoning guardrails & verification freshness** (`episodag.graph`, `episodag.compiler`, `episodag.scoring`, `episodag.memory`):
+  - Added `MemorySource` trust tiers (`explicit_user_statement` > `agent_inferred` > `external_document`), `MemoryType` (`preference`, `decision`, `fact`, `episode`, `failure`, `task`), and `last_verified` temporal decay freshness anchoring.
+  - Prevented lower-trust (`agent_inferred` / `external_document`) writes from silently superseding higher-trust beliefs, auditing blocked attempts via `CONTRADICTS` edges (`blocked_by="source_trust_guardrail"`), evicting them during compilation as `EvictionReason.TRUST_BLOCKED` even under adversarial queries, and exposing them via `conflicts()`.
+  - Added `verify()` to refresh `last_verified` freshness and optionally update `confidence` or promote `source` trust with atomic reconciliation.
+- **Zero-dependency pluggable memory extraction plugins** (`episodag.extractors`, `episodag.memory`):
+  - Added PEP 544 `MemoryExtractor` protocol, built-in offline `RuleBasedExtractor` (preserving speaker trust boundaries across `User:` / `Assistant:` / `Doc:` prefixes), `CallableExtractor` adapter for custom or optional LLM extractors, and `Episodag.extract_transcript()` (`dry_run` + trust-conflict reporting).
+- **CLI, MCP server (18 tools), demo & tests** (`episodag.cli`, `episodag.mcp_server`, `examples/06_scoped_preferences_and_trust_guardrails.py`, `tests/test_scopes_trust_and_extractors.py`):
+  - Added `verify`, `conflicts`, and `extract` CLI subcommands and MCP tools alongside 4-level scope & provenance flags across `remember`, `recall`, `compile`, `explain`, `handoff`, `resume`, `history`, and `ingest` (`43` total tests).
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
@@ -92,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQLite WAL + FTS5 storage engine** (`episodag.storage`): zero-dependency persistence with versioned schema migrations (`v1`, `v2`), external-content FTS5 indexing with automatic triggers, branch-scoped views, deterministic SHA-256 content hashing, and bi-temporal valid-time / system-time queries.
 - **Causal DAG engine** (`episodag.graph`): strict cycle prevention on causal edges with exact cycle-path diagnostics, deterministic `ancestors()` / `descendants()` traversal, `explain(node_id)` provenance dossiers, and automatic contradiction detection with history-preserving belief supersession.
 
+[0.7.0]: https://github.com/luoyeETH/episodag/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/luoyeETH/episodag/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/luoyeETH/episodag/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/luoyeETH/episodag/compare/v0.4.0...v0.4.2

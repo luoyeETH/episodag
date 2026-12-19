@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
+from episodag.extractors import CallableExtractor, MemoryExtractor, RuleBasedExtractor
 from episodag.graph import CausalGraph, beliefs_contradict
 from episodag.handoff import HandoffEngine, VALID_SCOPES
 from episodag.mcp_server import MCPServer
 from episodag.memory import Episodag
 from episodag.models import (
     DAG_EDGE_TYPES,
+    SCOPE_PRECEDENCE,
+    SOURCE_TRUST_RANK,
+    BeliefConflict,
     BranchDiff,
     BranchError,
     BranchInfo,
@@ -29,6 +33,8 @@ from episodag.models import (
     EvictedItem,
     EvictionReason,
     Explanation,
+    ExtractedMemory,
+    ExtractionReport,
     ForgetMode,
     ForgetResult,
     GCReport,
@@ -39,6 +45,9 @@ from episodag.models import (
     HistoryStatus,
     MemoryLayer,
     MemoryNode,
+    MemoryScope,
+    MemorySource,
+    MemoryType,
     MergeConflict,
     MergeConflictError,
     MergeResult,
@@ -51,6 +60,7 @@ from episodag.models import (
     QueryExplanation,
     ResumePacket,
     SchemaMigrationError,
+    ScopeContext,
     ScoreBreakdown,
     SnapshotInfo,
     StoreStats,
@@ -63,11 +73,13 @@ from episodag.scoring import HybridScorer, ScoredCandidate, ScoringConfig, Tfidf
 from episodag.storage import SCHEMA_VERSION, Storage
 
 __all__ = [
+    "BeliefConflict",
     "BranchDiff",
     "BranchError",
     "BranchInfo",
     "BranchManager",
     "BudgetMode",
+    "CallableExtractor",
     "CallableTokenizer",
     "CausalEdge",
     "CausalGraph",
@@ -85,6 +97,8 @@ __all__ = [
     "EvictedItem",
     "EvictionReason",
     "Explanation",
+    "ExtractedMemory",
+    "ExtractionReport",
     "ForgetMode",
     "ForgetResult",
     "GCReport",
@@ -96,8 +110,12 @@ __all__ = [
     "HistoryStatus",
     "HybridScorer",
     "MCPServer",
+    "MemoryExtractor",
     "MemoryLayer",
     "MemoryNode",
+    "MemoryScope",
+    "MemorySource",
+    "MemoryType",
     "MergeConflict",
     "MergeConflictError",
     "MergeResult",
@@ -110,8 +128,12 @@ __all__ = [
     "QueryExplainSelected",
     "QueryExplanation",
     "ResumePacket",
+    "RuleBasedExtractor",
     "SCHEMA_VERSION",
+    "SCOPE_PRECEDENCE",
+    "SOURCE_TRUST_RANK",
     "SchemaMigrationError",
+    "ScopeContext",
     "ScoreBreakdown",
     "ScoredCandidate",
     "ScoringConfig",
