@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import json
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -16,6 +17,9 @@ from episodag.models import (
     EdgeType,
     EpisodagError,
     MemoryLayer,
+    MemoryScope,
+    MemorySource,
+    MemoryType,
     MergeConflictError,
     MergeStrategy,
     format_timestamp,
@@ -61,6 +65,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Memory layer (default: episodic).",
     )
     p_ingest.add_argument("--branch", default=None, help="Target branch (default: checked-out branch).")
+    p_ingest.add_argument(
+        "--scope",
+        choices=[s.value for s in MemoryScope],
+        default=MemoryScope.GLOBAL.value,
+        help="Memory scope (default: global).",
+    )
+    p_ingest.add_argument("--scope-id", default="", help="Scope identifier for workspace/project/session.")
+    p_ingest.add_argument(
+        "--source",
+        choices=[s.value for s in MemorySource],
+        default=MemorySource.EXPLICIT_USER_STATEMENT.value,
+        help="Trust provenance source tier.",
+    )
+    p_ingest.add_argument(
+        "--memory-type",
+        choices=[t.value for t in MemoryType],
+        default=None,
+        help="Optional explicit memory type.",
+    )
+    p_ingest.add_argument("--last-verified", default=None, help="Verification timestamp (ISO-8601 or epoch).")
     p_ingest.add_argument("--subject", default="", help="Belief subject key.")
     p_ingest.add_argument("--predicate", default="", help="Belief predicate/relation key.")
     p_ingest.add_argument("--value", default="", help="Canonical belief value for contradiction checks.")
@@ -100,7 +124,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_compile.add_argument("query", nargs="?", default="", help="Retrieval query.")
     p_compile.add_argument("--max-tokens", type=int, default=512, help="Strict token budget ceiling.")
     p_compile.add_argument("--branch", default=None, help="Branch to compile from.")
-    p_compile.add_argument("--project", default=None, help="Optional project filter (keeps global preferences).")
+    p_compile.add_argument("--project", default=None, help="Optional project scope filter.")
+    p_compile.add_argument("--workspace", default=None, help="Optional workspace scope filter.")
+    p_compile.add_argument("--session", default=None, help="Optional session scope filter.")
+    p_compile.add_argument(
+        "--scope",
+        choices=[s.value for s in MemoryScope],
+        default=None,
+        help="Optional explicit scope filter.",
+    )
+    p_compile.add_argument("--scope-id", default=None, help="Optional explicit scope identifier.")
     p_compile.add_argument("--as-of", default=None, help="Bi-temporal valid-time instant (ISO-8601 or epoch).")
     p_compile.add_argument("--recorded-as-of", default=None, help="System-time instant (ISO-8601 or epoch).")
     p_compile.add_argument(
@@ -139,7 +172,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_explain.add_argument("--query", dest="force_query", action="store_true", help="Force query-level retrieval explanation.")
     p_explain.add_argument("--node", dest="force_node", action="store_true", help="Force node-level causal lineage explanation.")
     p_explain.add_argument("--branch", default=None, help="Branch to inspect.")
-    p_explain.add_argument("--project", default=None, help="Optional project filter (query mode).")
+    p_explain.add_argument("--project", default=None, help="Optional project scope filter (query mode).")
+    p_explain.add_argument("--workspace", default=None, help="Optional workspace scope filter (query mode).")
+    p_explain.add_argument("--session", default=None, help="Optional session scope filter (query mode).")
+    p_explain.add_argument(
+        "--scope",
+        choices=[s.value for s in MemoryScope],
+        default=None,
+        help="Optional explicit scope filter (query mode).",
+    )
+    p_explain.add_argument("--scope-id", default=None, help="Optional explicit scope ID (query mode).")
     p_explain.add_argument("--as-of", default=None, help="Optional bi-temporal valid-time cutoff.")
     p_explain.add_argument("--recorded-as-of", default=None, help="Optional system-time cutoff (query mode).")
     p_explain.add_argument("--max-tokens", type=int, default=2048, help="Token budget for query explanation (default: 2048).")
@@ -249,16 +291,25 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_rem)
     p_rem.add_argument("content", help="Memory text content.")
     p_rem.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_rem.add_argument("--workspace", default="", help="Workspace name.")
+    p_rem.add_argument("--session", default="", help="Session identifier.")
     p_rem.add_argument(
         "--scope",
-        choices=["global", "workspace", "project", "session"],
+        choices=[s.value for s in MemoryScope],
         default="",
         help="Optional scope label (auto-inferred when omitted).",
     )
+    p_rem.add_argument("--scope-id", default="", help="Optional explicit scope identifier.")
     p_rem.add_argument(
         "--kind",
         default="",
         help="Semantic role (decision, preference, issue, failure, completed_task, pending_task, next_step, fact, episode).",
+    )
+    p_rem.add_argument(
+        "--memory-type",
+        choices=[t.value for t in MemoryType],
+        default=None,
+        help="Optional explicit memory type.",
     )
     p_rem.add_argument(
         "--layer",
@@ -273,7 +324,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rem.add_argument("--confidence", type=float, default=1.0, help="Confidence score in [0.0, 1.0].")
     p_rem.add_argument("--pin", action="store_true", help="Pin memory as high-priority invariant.")
     p_rem.add_argument("--agent", default="", help="Originating agent/model (e.g. 'claude-code').")
-    p_rem.add_argument("--source", default="", help="Provenance source label.")
+    p_rem.add_argument(
+        "--source",
+        choices=[s.value for s in MemorySource],
+        default=None,
+        help="Trust provenance source tier.",
+    )
+    p_rem.add_argument("--last-verified", default=None, help="Verification timestamp (ISO-8601 or epoch).")
     p_rem.add_argument("--file", dest="files", action="append", default=[], help="Related file path (repeatable).")
     p_rem.add_argument("--tag", action="append", default=[], help="Tag (repeatable).")
     p_rem.add_argument("--valid-from", default=None, help="Bi-temporal valid_from (ISO-8601 UTC or epoch).")
@@ -288,7 +345,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec = sub.add_parser("recall", help="Retrieve and compile a deterministic token-bounded context bundle.")
     _add_common_flags(p_rec)
     p_rec.add_argument("query", nargs="?", default="", help="Retrieval query.")
-    p_rec.add_argument("--project", default=None, help="Optional project filter (keeps global preferences).")
+    p_rec.add_argument("--project", default=None, help="Optional project scope filter.")
+    p_rec.add_argument("--workspace", default=None, help="Optional workspace scope filter.")
+    p_rec.add_argument("--session", default=None, help="Optional session scope filter.")
+    p_rec.add_argument("--scope", choices=[s.value for s in MemoryScope], default=None)
+    p_rec.add_argument("--scope-id", default=None)
     p_rec.add_argument("--max-tokens", type=int, default=1024, help="Strict token budget ceiling (default: 1024).")
     p_rec.add_argument("--branch", default=None, help="Branch to recall from.")
     p_rec.add_argument("--as-of", default=None, help="Bi-temporal valid-time instant.")
@@ -342,6 +403,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(p_hnd)
     p_hnd.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_hnd.add_argument("--workspace", default="", help="Optional workspace scope.")
+    p_hnd.add_argument("--session", default="", help="Optional session scope.")
     p_hnd.add_argument("--branch", default=None, help="Source branch.")
     p_hnd.add_argument("--from-agent", default="", help="Outgoing agent name.")
     p_hnd.add_argument("--to-agent", default="", help="Incoming agent name.")
@@ -358,6 +421,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(p_res)
     p_res.add_argument("--project", default="", help="Project name (e.g. 'my-app').")
+    p_res.add_argument("--workspace", default="", help="Optional workspace scope.")
+    p_res.add_argument("--session", default="", help="Optional session scope.")
     p_res.add_argument("--query", default="", help="Optional focus query for additional context.")
     p_res.add_argument("--agent", default="", help="Resuming agent name (e.g. 'codex').")
     p_res.add_argument("--branch", default=None, help="Branch to resume from.")
@@ -377,9 +442,67 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_flags(p_hist)
     p_hist.add_argument("subject", help="Subject key (e.g. 'my-app.storage').")
     p_hist.add_argument("--predicate", default=None, help="Optional predicate filter.")
+    p_hist.add_argument("--scope", choices=[s.value for s in MemoryScope], default=None)
+    p_hist.add_argument("--scope-id", default=None)
     p_hist.add_argument("--branch", default=None, help="Branch to inspect.")
     p_hist.add_argument("--as-of", default=None, help="Reference timestamp for active/superseded status.")
     p_hist.add_argument("--limit", type=int, default=None, help="Maximum most-recent entries to display.")
+
+    # ---- v0.7.0 lifecycle, trust verification & extraction commands ----
+
+    # verify
+    p_ver = sub.add_parser(
+        "verify",
+        help="Refresh last_verified timestamp and optionally promote a node's trust source.",
+    )
+    _add_common_flags(p_ver)
+    p_ver.add_argument("node_id", help="Target memory node ID.")
+    p_ver.add_argument("--branch", default=None, help="Target branch.")
+    p_ver.add_argument("--verified-at", default=None, help="Explicit verification timestamp.")
+    p_ver.add_argument("--confidence", type=float, default=None, help="Optional updated confidence in [0.0, 1.0].")
+    p_ver.add_argument(
+        "--promote-source",
+        choices=[s.value for s in MemorySource],
+        default=None,
+        help="Optional trust source promotion (e.g. explicit_user_statement).",
+    )
+    p_ver.add_argument("--no-reconcile", action="store_true", help="Skip supersession reconciliation after promotion.")
+
+    # conflicts
+    p_conf = sub.add_parser(
+        "conflicts",
+        help="List unresolved active belief contradictions and trust-guarded blocks.",
+    )
+    _add_common_flags(p_conf)
+    p_conf.add_argument("--branch", default=None, help="Branch to inspect.")
+    p_conf.add_argument("--scope", choices=[s.value for s in MemoryScope], default=None)
+    p_conf.add_argument("--scope-id", default=None)
+    p_conf.add_argument("--subject", default=None)
+    p_conf.add_argument("--as-of", default=None)
+
+    # extract
+    p_ext = sub.add_parser(
+        "extract",
+        help="Extract structured candidate memories from a transcript using the offline rule-based extractor.",
+    )
+    _add_common_flags(p_ext)
+    p_ext.add_argument("text", nargs="?", default=None, help="Raw transcript text (or pass --file).")
+    p_ext.add_argument("--file", dest="transcript_file", default=None, help="Path to transcript text file.")
+    p_ext.add_argument("--scope", choices=[s.value for s in MemoryScope], default=MemoryScope.PROJECT.value)
+    p_ext.add_argument("--scope-id", default="")
+    p_ext.add_argument("--project", default="")
+    p_ext.add_argument("--workspace", default="")
+    p_ext.add_argument("--session", default="")
+    p_ext.add_argument(
+        "--source",
+        choices=[s.value for s in MemorySource],
+        default=MemorySource.AGENT_INFERRED.value,
+    )
+    p_ext.add_argument("--agent", default="")
+    p_ext.add_argument("--branch", default=None)
+    p_ext.add_argument("--valid-from", default=None)
+    p_ext.add_argument("--recorded-at", default=None)
+    p_ext.add_argument("--dry-run", action="store_true", help="Preview extracted memories without writing.")
 
     # demo
     p_demo = sub.add_parser("demo", help="Run a self-contained end-to-end showcase.")
@@ -617,6 +740,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     args.content,
                     layer=args.layer,
                     branch=args.branch,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
+                    source=args.source,
+                    memory_type=args.memory_type,
+                    last_verified=args.last_verified,
                     subject=args.subject,
                     predicate=args.predicate,
                     value=args.value,
@@ -663,6 +791,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     max_tokens=args.max_tokens,
                     branch=args.branch,
                     project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
                     as_of=args.as_of,
                     recorded_as_of=args.recorded_as_of,
                     include_causal_deps=not args.no_causal_deps,
@@ -723,6 +855,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     max_tokens=args.max_tokens,
                     branch=args.branch,
                     project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
                     as_of=args.as_of,
                     recorded_as_of=args.recorded_as_of,
                     include_causal_deps=not args.no_causal_deps,
@@ -884,15 +1020,22 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"superseded={st.superseded_nodes}, pinned={st.pinned_nodes}) "
                         f"edges={st.total_edges}"
                     )
-                    print(f"by_layer={st.nodes_by_layer} by_edge_type={st.edges_by_type}")
+                    print(
+                        f"by_layer={st.nodes_by_layer} by_scope={st.nodes_by_scope} "
+                        f"by_edge_type={st.edges_by_type}"
+                    )
                 return 0
 
             if args.command == "remember":
                 node = mem.remember(
                     args.content,
                     project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
                     scope=args.scope,
+                    scope_id=args.scope_id,
                     kind=args.kind,
+                    memory_type=args.memory_type,
                     layer=args.layer,
                     branch=args.branch,
                     subject=args.subject,
@@ -902,6 +1045,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     pinned=args.pin,
                     agent=args.agent,
                     source=args.source,
+                    last_verified=args.last_verified,
                     files=args.files,
                     tags=args.tag,
                     valid_from=args.valid_from,
@@ -915,11 +1059,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if args.json:
                     _print_json(node.to_dict())
                 else:
-                    proj_part = f" project={args.project}" if args.project else ""
-                    kind_part = f" kind={args.kind}" if args.kind else ""
                     print(
-                        f"Remembered {node.node_id} [{node.layer.value}] "
-                        f"branch={node.branch}{proj_part}{kind_part} tokens={node.token_count}"
+                        f"Remembered {node.node_id} [{node.layer.value}|{node.memory_type.value}] "
+                        f"scope={node.scope_label()} source={node.source.value} "
+                        f"branch={node.branch} tokens={node.token_count}"
                     )
                 return 0
 
@@ -927,6 +1070,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 bundle = mem.recall(
                     args.query,
                     project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
                     max_tokens=args.max_tokens,
                     branch=args.branch,
                     as_of=args.as_of,
@@ -1019,6 +1166,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if args.command == "handoff":
                 pkt = mem.handoff(
                     project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
                     branch=args.branch,
                     from_agent=args.from_agent,
                     to_agent=args.to_agent,
@@ -1037,6 +1186,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if args.command == "resume":
                 rpkt = mem.resume(
                     project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
                     query=args.query,
                     branch=args.branch,
                     agent=args.agent,
@@ -1072,6 +1223,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     args.subject,
                     predicate=args.predicate,
                     branch=args.branch,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
                     as_of=args.as_of,
                     limit=args.limit,
                 )
@@ -1079,6 +1232,86 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _print_json(hist.to_dict())
                 else:
                     print(hist.format_text())
+                return 0
+
+            if args.command == "verify":
+                updated = mem.verify(
+                    args.node_id,
+                    branch=args.branch,
+                    verified_at=args.verified_at,
+                    confidence=args.confidence,
+                    promote_source=args.promote_source,
+                    reconcile=not args.no_reconcile,
+                )
+                if args.json:
+                    _print_json(updated.to_dict())
+                else:
+                    print(
+                        f"Verified {updated.node_id} scope={updated.scope_label()} "
+                        f"source={updated.source.value} confidence={updated.confidence:.2f} "
+                        f"last_verified={format_timestamp(updated.last_verified)}"
+                    )
+                return 0
+
+            if args.command == "conflicts":
+                items = mem.conflicts(
+                    branch=args.branch,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
+                    subject=args.subject,
+                    as_of=args.as_of,
+                )
+                if args.json:
+                    _print_json({"conflict_count": len(items), "conflicts": [c.to_dict() for c in items]})
+                else:
+                    if not items:
+                        print("(no active conflicts)")
+                    for idx, c in enumerate(items, start=1):
+                        tag = f" [{c.blocked_by}]" if c.blocked_by else ""
+                        scope_lbl = f"{c.scope.value}:{c.scope_id}" if c.scope_id else c.scope.value
+                        print(f"{idx}. ({scope_lbl}) {c.subject}.{c.predicate}{tag}: {c.reason}")
+                        print(
+                            f"   existing : {c.existing.node_id} ({c.existing.source.value}) {c.existing.content}"
+                        )
+                        print(
+                            f"   candidate: {c.candidate.node_id} ({c.candidate.source.value}) {c.candidate.content}"
+                        )
+                return 0
+
+            if args.command == "extract":
+                raw_text = args.text
+                if args.transcript_file:
+                    raw_text = Path(args.transcript_file).read_text(encoding="utf-8")
+                if not raw_text or not raw_text.strip():
+                    raise ValueError("extract requires transcript text or --file <path>")
+                rep = mem.extract_transcript(
+                    raw_text,
+                    scope=args.scope,
+                    scope_id=args.scope_id,
+                    project=args.project,
+                    workspace=args.workspace,
+                    session=args.session,
+                    source=args.source,
+                    agent=args.agent,
+                    branch=args.branch,
+                    valid_from=args.valid_from,
+                    recorded_at=args.recorded_at,
+                    dry_run=args.dry_run,
+                )
+                if args.json:
+                    _print_json(rep.to_dict())
+                else:
+                    mode = "DRY-RUN " if rep.dry_run else ""
+                    print(
+                        f"{mode}Extract ({rep.extractor_name}) on '{rep.branch}': "
+                        f"extracted={len(rep.extracted)} ingested={len(rep.ingested_nodes)} "
+                        f"trust_blocked={len(rep.blocked_conflicts)}"
+                    )
+                    for item in rep.extracted:
+                        print(
+                            f"  - [{item.layer.value}|{item.memory_type.value}|{item.source.value}] "
+                            f"{item.content}"
+                        )
                 return 0
 
     except MergeConflictError as exc:

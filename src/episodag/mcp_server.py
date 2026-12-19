@@ -37,6 +37,22 @@ def _tool_definitions() -> list[dict[str, Any]]:
                         "default": "episodic",
                     },
                     "branch": {"type": "string", "description": "Target branch (defaults to active)."},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                        "default": "global",
+                    },
+                    "scope_id": {"type": "string", "description": "Identifier for workspace/project/session scope."},
+                    "source": {
+                        "type": "string",
+                        "enum": ["explicit_user_statement", "agent_inferred", "external_document"],
+                        "default": "explicit_user_statement",
+                    },
+                    "memory_type": {
+                        "type": "string",
+                        "enum": ["preference", "decision", "fact", "episode", "failure", "task"],
+                    },
+                    "last_verified": {"type": ["string", "number"]},
                     "subject": {"type": "string", "description": "Entity or topic key for beliefs."},
                     "predicate": {"type": "string", "description": "Relation/attribute key for beliefs."},
                     "value": {"type": "string", "description": "Canonical value for contradiction checks."},
@@ -85,6 +101,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "query": {"type": "string", "description": "Task or retrieval query."},
                     "project": {"type": "string", "description": "Optional project filter (keeps global preferences)."},
+                    "workspace": {"type": "string", "description": "Optional workspace scope filter."},
+                    "session": {"type": "string", "description": "Optional session scope filter."},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                    },
+                    "scope_id": {"type": "string"},
                     "max_tokens": {"type": "integer", "minimum": 0, "default": 1024},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"], "description": "Bi-temporal valid-time instant."},
@@ -119,6 +142,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "node_id": {"type": "string", "description": "Target memory node ID for causal lineage."},
                     "query": {"type": "string", "description": "Natural-language query for retrieval explanation."},
                     "project": {"type": "string", "description": "Optional project filter for query explanation."},
+                    "workspace": {"type": "string"},
+                    "session": {"type": "string"},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                    },
+                    "scope_id": {"type": "string"},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"]},
                     "recorded_as_of": {"type": ["string", "number"]},
@@ -206,17 +236,24 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "content": {"type": "string", "description": "Memory text content."},
                     "project": {"type": "string", "description": "Project identifier (e.g. 'my-app')."},
+                    "workspace": {"type": "string", "description": "Workspace identifier."},
+                    "session": {"type": "string", "description": "Session identifier."},
                     "scope": {
                         "type": "string",
                         "enum": ["global", "workspace", "project", "session"],
                         "description": "Optional scope label (auto-inferred when omitted).",
                     },
+                    "scope_id": {"type": "string", "description": "Explicit identifier for workspace/project/session scope."},
                     "kind": {
                         "type": "string",
                         "description": (
                             "Optional semantic role: decision, preference, issue, bug, failure, "
                             "failed_attempt, completed_task, pending_task, next_step, fact, episode."
                         ),
+                    },
+                    "memory_type": {
+                        "type": "string",
+                        "enum": ["preference", "decision", "fact", "episode", "failure", "task"],
                     },
                     "layer": {
                         "type": "string",
@@ -230,7 +267,12 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0},
                     "pinned": {"type": "boolean", "default": False},
                     "agent": {"type": "string", "description": "Originating agent/model (e.g. 'claude-code')."},
-                    "source": {"type": "string", "description": "Provenance source label."},
+                    "source": {
+                        "type": "string",
+                        "enum": ["explicit_user_statement", "agent_inferred", "external_document"],
+                        "description": "Trust provenance source tier.",
+                    },
+                    "last_verified": {"type": ["string", "number"]},
                     "files": {"type": "array", "items": {"type": "string"}},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "valid_from": {"type": ["string", "number"]},
@@ -256,6 +298,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "query": {"type": "string", "description": "Task or retrieval query."},
                     "project": {"type": "string", "description": "Optional project filter."},
+                    "workspace": {"type": "string", "description": "Optional workspace scope filter."},
+                    "session": {"type": "string", "description": "Optional session scope filter."},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                    },
+                    "scope_id": {"type": "string"},
                     "max_tokens": {"type": "integer", "minimum": 0, "default": 1024},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"]},
@@ -338,6 +387,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "project": {"type": "string", "description": "Project name (e.g. 'my-app')."},
+                    "workspace": {"type": "string"},
+                    "session": {"type": "string"},
                     "branch": {"type": "string"},
                     "from_agent": {"type": "string", "description": "Outgoing agent name."},
                     "to_agent": {"type": "string", "description": "Incoming agent name."},
@@ -359,6 +410,8 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "project": {"type": "string", "description": "Project name (e.g. 'my-app')."},
+                    "workspace": {"type": "string"},
+                    "session": {"type": "string"},
                     "query": {"type": "string", "description": "Optional focus query for additional context."},
                     "agent": {"type": "string", "description": "Resuming agent name (e.g. 'codex')."},
                     "branch": {"type": "string"},
@@ -383,6 +436,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "node_id": {"type": "string"},
                     "query": {"type": "string"},
                     "project": {"type": "string"},
+                    "workspace": {"type": "string"},
+                    "session": {"type": "string"},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                    },
+                    "scope_id": {"type": "string"},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"]},
                     "recorded_as_of": {"type": ["string", "number"]},
@@ -409,11 +469,92 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "properties": {
                     "subject": {"type": "string", "description": "Subject key (e.g. 'my-app.storage')."},
                     "predicate": {"type": "string", "description": "Optional predicate filter."},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                    },
+                    "scope_id": {"type": "string"},
                     "branch": {"type": "string"},
                     "as_of": {"type": ["string", "number"]},
                     "limit": {"type": "integer", "minimum": 1},
                 },
                 "required": ["subject"],
+            },
+        },
+        # ---- v0.7.0 lifecycle, trust verification & extraction tools ----
+        {
+            "name": "verify",
+            "description": (
+                "Refresh a memory node's last_verified timestamp and optionally update confidence "
+                "or promote its trust source (e.g. agent_inferred -> explicit_user_statement)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": {"type": "string", "description": "Target memory node ID."},
+                    "branch": {"type": "string"},
+                    "verified_at": {"type": ["string", "number"]},
+                    "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "promote_source": {
+                        "type": "string",
+                        "enum": ["explicit_user_statement", "agent_inferred", "external_document"],
+                    },
+                    "reconcile": {"type": "boolean", "default": True},
+                },
+                "required": ["node_id"],
+            },
+        },
+        {
+            "name": "conflicts",
+            "description": (
+                "List unresolved active semantic belief contradictions, including lower-trust "
+                "memories blocked by the source_trust_guardrail."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": {"type": "string"},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                    },
+                    "scope_id": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "as_of": {"type": ["string", "number"]},
+                },
+            },
+        },
+        {
+            "name": "extract",
+            "description": (
+                "Extract structured candidate memories from a raw transcript using the configured "
+                "offline MemoryExtractor plugin and optionally ingest them under trust guardrails."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "transcript": {"type": "string", "description": "Raw transcript or notes text."},
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "project", "session"],
+                        "default": "project",
+                    },
+                    "scope_id": {"type": "string"},
+                    "project": {"type": "string"},
+                    "workspace": {"type": "string"},
+                    "session": {"type": "string"},
+                    "source": {
+                        "type": "string",
+                        "enum": ["explicit_user_statement", "agent_inferred", "external_document"],
+                        "default": "agent_inferred",
+                    },
+                    "agent": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "valid_from": {"type": ["string", "number"]},
+                    "recorded_at": {"type": ["string", "number"]},
+                    "dry_run": {"type": "boolean", "default": False},
+                },
+                "required": ["transcript"],
             },
         },
     ]
@@ -527,6 +668,11 @@ class MCPServer:
                 content,
                 layer=str(args.get("layer", "episodic")),
                 branch=self._branch(args),
+                scope=args.get("scope"),
+                scope_id=str(args.get("scope_id", "")),
+                source=args.get("source"),
+                memory_type=args.get("memory_type"),
+                last_verified=args.get("last_verified"),
                 subject=str(args.get("subject", "")),
                 predicate=str(args.get("predicate", "")),
                 value=str(args.get("value", "")),
@@ -562,6 +708,10 @@ class MCPServer:
                 max_tokens=int(args.get("max_tokens", 1024)),
                 branch=self._branch(args),
                 project=args.get("project"),
+                workspace=args.get("workspace"),
+                session=args.get("session"),
+                scope=args.get("scope"),
+                scope_id=args.get("scope_id"),
                 as_of=args.get("as_of"),
                 recorded_as_of=args.get("recorded_as_of"),
                 include_causal_deps=bool(args.get("include_causal_deps", True)),
@@ -590,6 +740,10 @@ class MCPServer:
                     max_tokens=int(args.get("max_tokens", 2048)),
                     branch=self._branch(args),
                     project=args.get("project"),
+                    workspace=args.get("workspace"),
+                    session=args.get("session"),
+                    scope=args.get("scope"),
+                    scope_id=args.get("scope_id"),
                     as_of=args.get("as_of"),
                     recorded_as_of=args.get("recorded_as_of"),
                     include_causal_deps=bool(args.get("include_causal_deps", True)),
@@ -657,8 +811,12 @@ class MCPServer:
             node = self._memory.remember(
                 content,
                 project=str(args.get("project", "")),
+                workspace=str(args.get("workspace", "")),
+                session=str(args.get("session", "")),
                 scope=str(args.get("scope", "")),
+                scope_id=str(args.get("scope_id", "")),
                 kind=str(args.get("kind", "")),
+                memory_type=args.get("memory_type"),
                 layer=args.get("layer"),
                 branch=self._branch(args),
                 subject=str(args.get("subject", "")),
@@ -667,7 +825,8 @@ class MCPServer:
                 confidence=float(args.get("confidence", 1.0)),
                 pinned=bool(args.get("pinned", False)),
                 agent=str(args.get("agent", "")),
-                source=str(args.get("source", "")),
+                source=args.get("source"),
+                last_verified=args.get("last_verified"),
                 files=tuple(args.get("files") or ()),
                 tags=tuple(args.get("tags") or ()),
                 valid_from=args.get("valid_from"),
@@ -686,6 +845,10 @@ class MCPServer:
             bundle = self._memory.recall(
                 query,
                 project=args.get("project"),
+                workspace=args.get("workspace"),
+                session=args.get("session"),
+                scope=args.get("scope"),
+                scope_id=args.get("scope_id"),
                 max_tokens=int(args.get("max_tokens", 1024)),
                 branch=self._branch(args),
                 as_of=args.get("as_of"),
@@ -735,6 +898,8 @@ class MCPServer:
         if name == "handoff":
             pkt = self._memory.handoff(
                 project=str(args.get("project", "")),
+                workspace=str(args.get("workspace", "")),
+                session=str(args.get("session", "")),
                 branch=self._branch(args),
                 from_agent=str(args.get("from_agent", "")),
                 to_agent=str(args.get("to_agent", "")),
@@ -749,6 +914,8 @@ class MCPServer:
         if name == "resume":
             rpkt = self._memory.resume(
                 project=str(args.get("project", "")),
+                workspace=str(args.get("workspace", "")),
+                session=str(args.get("session", "")),
                 query=str(args.get("query", "")),
                 branch=self._branch(args),
                 agent=str(args.get("agent", "")),
@@ -769,10 +936,56 @@ class MCPServer:
                 subject,
                 predicate=args.get("predicate"),
                 branch=self._branch(args),
+                scope=args.get("scope"),
+                scope_id=args.get("scope_id"),
                 as_of=args.get("as_of"),
                 limit=int(args["limit"]) if args.get("limit") is not None else None,
             )
             return hist.to_dict()
+
+        if name == "verify":
+            node_id = args.get("node_id")
+            if not isinstance(node_id, str) or not node_id.strip():
+                raise ValueError("verify requires a non-empty 'node_id'")
+            updated = self._memory.verify(
+                node_id,
+                branch=self._branch(args),
+                verified_at=args.get("verified_at"),
+                confidence=float(args["confidence"]) if args.get("confidence") is not None else None,
+                promote_source=args.get("promote_source"),
+                reconcile=bool(args.get("reconcile", True)),
+            )
+            return {"node": updated.to_dict()}
+
+        if name == "conflicts":
+            items = self._memory.conflicts(
+                branch=self._branch(args),
+                scope=args.get("scope"),
+                scope_id=args.get("scope_id"),
+                subject=args.get("subject"),
+                as_of=args.get("as_of"),
+            )
+            return {"conflict_count": len(items), "conflicts": [c.to_dict() for c in items]}
+
+        if name == "extract":
+            transcript = args.get("transcript")
+            if not isinstance(transcript, str) or not transcript.strip():
+                raise ValueError("extract requires a non-empty 'transcript'")
+            rep = self._memory.extract_transcript(
+                transcript,
+                scope=args.get("scope", "project"),
+                scope_id=str(args.get("scope_id", "")),
+                project=str(args.get("project", "")),
+                workspace=str(args.get("workspace", "")),
+                session=str(args.get("session", "")),
+                source=args.get("source", "agent_inferred"),
+                agent=str(args.get("agent", "")),
+                branch=self._branch(args),
+                valid_from=args.get("valid_from"),
+                recorded_at=args.get("recorded_at"),
+                dry_run=bool(args.get("dry_run", False)),
+            )
+            return rep.to_dict()
 
         raise ValueError(f"Unknown tool: {name!r}")
 
