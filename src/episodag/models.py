@@ -29,6 +29,49 @@ class MemoryLayer(str, Enum):
     SEMANTIC = "semantic"
 
 
+class MemoryScope(str, Enum):
+    """First-class 4-level scope hierarchy: session > project > workspace > global."""
+
+    GLOBAL = "global"
+    WORKSPACE = "workspace"
+    PROJECT = "project"
+    SESSION = "session"
+
+
+SCOPE_PRECEDENCE: dict[MemoryScope, int] = {
+    MemoryScope.GLOBAL: 0,
+    MemoryScope.WORKSPACE: 1,
+    MemoryScope.PROJECT: 2,
+    MemoryScope.SESSION: 3,
+}
+
+
+class MemorySource(str, Enum):
+    """Trust provenance tier preventing untrusted writes from silently superseding explicit user rules."""
+
+    EXPLICIT_USER_STATEMENT = "explicit_user_statement"
+    AGENT_INFERRED = "agent_inferred"
+    EXTERNAL_DOCUMENT = "external_document"
+
+
+SOURCE_TRUST_RANK: dict[MemorySource, int] = {
+    MemorySource.EXTERNAL_DOCUMENT: 0,
+    MemorySource.AGENT_INFERRED: 1,
+    MemorySource.EXPLICIT_USER_STATEMENT: 2,
+}
+
+
+class MemoryType(str, Enum):
+    """Semantic classification of a stored memory record."""
+
+    PREFERENCE = "preference"
+    DECISION = "decision"
+    FACT = "fact"
+    EPISODE = "episode"
+    FAILURE = "failure"
+    TASK = "task"
+
+
 class EdgeType(str, Enum):
     """Typed causal and epistemic edges connecting memory nodes."""
 
@@ -58,6 +101,8 @@ class EvictionReason(str, Enum):
     NOT_YET_VALID = "not_yet_valid"
     LAYER_EXCLUDED = "layer_excluded"
     SCOPE_EXCLUDED = "scope_excluded"
+    SCOPE_OVERRIDDEN = "scope_overridden"
+    TRUST_BLOCKED = "trust_blocked"
 
 
 class MergeStrategy(str, Enum):
@@ -262,8 +307,224 @@ def _yaml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def parse_memory_scope(value: MemoryScope | str | None) -> MemoryScope:
+    """Normalize a scope string or enum into ``MemoryScope`` (defaults to ``GLOBAL``)."""
+    if value is None:
+        return MemoryScope.GLOBAL
+    if isinstance(value, MemoryScope):
+        return value
+    raw = str(value).strip().lower()
+    if not raw:
+        return MemoryScope.GLOBAL
+    try:
+        return MemoryScope(raw)
+    except ValueError as exc:
+        allowed = ", ".join(s.value for s in MemoryScope)
+        raise ValueError(f"Unsupported scope {value!r}; expected one of: {allowed}") from exc
+
+
+def parse_memory_source(value: MemorySource | str | None) -> MemorySource:
+    """Normalize a source string or enum into ``MemorySource`` (defaults to explicit user statement)."""
+    if value is None:
+        return MemorySource.EXPLICIT_USER_STATEMENT
+    if isinstance(value, MemorySource):
+        return value
+    raw = str(value).strip().lower().replace("-", "_")
+    if not raw:
+        return MemorySource.EXPLICIT_USER_STATEMENT
+    aliases = {
+        "user": MemorySource.EXPLICIT_USER_STATEMENT,
+        "explicit": MemorySource.EXPLICIT_USER_STATEMENT,
+        "explicit_user": MemorySource.EXPLICIT_USER_STATEMENT,
+        "inferred": MemorySource.AGENT_INFERRED,
+        "agent": MemorySource.AGENT_INFERRED,
+        "external": MemorySource.EXTERNAL_DOCUMENT,
+        "doc": MemorySource.EXTERNAL_DOCUMENT,
+        "document": MemorySource.EXTERNAL_DOCUMENT,
+    }
+    if raw in aliases:
+        return aliases[raw]
+    try:
+        return MemorySource(raw)
+    except ValueError as exc:
+        allowed = ", ".join(s.value for s in MemorySource)
+        raise ValueError(f"Unsupported source {value!r}; expected one of: {allowed}") from exc
+
+
+def infer_memory_type(
+    memory_type: MemoryType | str | None = None,
+    *,
+    kind: str = "",
+    layer: MemoryLayer = MemoryLayer.EPISODIC,
+) -> MemoryType:
+    """Resolve explicit ``memory_type`` or deterministically infer one from ``kind`` and ``layer``."""
+    if memory_type is not None:
+        if isinstance(memory_type, MemoryType):
+            return memory_type
+        raw = str(memory_type).strip().lower().replace("-", "_")
+        if raw:
+            try:
+                return MemoryType(raw)
+            except ValueError as exc:
+                allowed = ", ".join(t.value for t in MemoryType)
+                raise ValueError(
+                    f"Unsupported memory_type {memory_type!r}; expected one of: {allowed}"
+                ) from exc
+
+    norm_kind = kind.strip().lower().replace("-", "_")
+    kind_map: dict[str, MemoryType] = {
+        "preference": MemoryType.PREFERENCE,
+        "user_preference": MemoryType.PREFERENCE,
+        "constraint": MemoryType.PREFERENCE,
+        "invariant": MemoryType.PREFERENCE,
+        "policy": MemoryType.PREFERENCE,
+        "style": MemoryType.PREFERENCE,
+        "decision": MemoryType.DECISION,
+        "architecture": MemoryType.DECISION,
+        "architecture_decision": MemoryType.DECISION,
+        "fact": MemoryType.FACT,
+        "failure": MemoryType.FAILURE,
+        "failed_attempt": MemoryType.FAILURE,
+        "rejected": MemoryType.FAILURE,
+        "dead_end": MemoryType.FAILURE,
+        "task": MemoryType.TASK,
+        "pending_task": MemoryType.TASK,
+        "completed_task": MemoryType.TASK,
+        "next_step": MemoryType.TASK,
+        "todo": MemoryType.TASK,
+        "done": MemoryType.TASK,
+        "goal": MemoryType.TASK,
+        "checkpoint": MemoryType.TASK,
+        "episode": MemoryType.EPISODE,
+        "issue": MemoryType.EPISODE,
+        "bug": MemoryType.EPISODE,
+        "known_issue": MemoryType.EPISODE,
+    }
+    if norm_kind in kind_map:
+        return kind_map[norm_kind]
+    if layer == MemoryLayer.SEMANTIC:
+        return MemoryType.FACT
+    if layer == MemoryLayer.WORKING:
+        return MemoryType.TASK
+    return MemoryType.EPISODE
+
+
+@dataclass(frozen=True)
+class ScopeContext:
+    """Active hierarchical scope context (session > project > workspace > global)."""
+
+    workspace: str = ""
+    project: str = ""
+    session: str = ""
+    include_global: bool = True
+    exact_scope: MemoryScope | None = None
+    exact_scope_id: str = ""
+
+    @classmethod
+    def from_args(
+        cls,
+        *,
+        workspace: str | None = None,
+        project: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
+    ) -> ScopeContext | None:
+        ws = workspace.strip() if workspace and workspace.strip() else ""
+        pr = project.strip() if project and project.strip() else ""
+        ss = session.strip() if session and session.strip() else ""
+        sid = scope_id.strip() if scope_id and scope_id.strip() else ""
+
+        if scope is not None and str(scope).strip():
+            sc = parse_memory_scope(scope)
+            if not (ws or pr or ss):
+                if sc == MemoryScope.GLOBAL:
+                    return cls(exact_scope=MemoryScope.GLOBAL, exact_scope_id="")
+                if sc == MemoryScope.WORKSPACE and sid:
+                    ws = sid
+                elif sc == MemoryScope.PROJECT and sid:
+                    pr = sid
+                elif sc == MemoryScope.SESSION and sid:
+                    ss = sid
+                else:
+                    return cls(exact_scope=sc, exact_scope_id=sid)
+
+        if not (ws or pr or ss):
+            return None
+        return cls(workspace=ws, project=pr, session=ss, include_global=True)
+
+    def allows(self, node: MemoryNode) -> tuple[bool, str]:
+        """Return ``(allowed, reason)`` checking whether ``node`` is visible in this scope."""
+        if self.exact_scope is not None:
+            if node.scope != self.exact_scope:
+                return (
+                    False,
+                    f"node scope '{node.scope.value}' excluded (requested '{self.exact_scope.value}')",
+                )
+            if self.exact_scope_id and node.scope_id.strip().lower() != self.exact_scope_id.lower():
+                return (
+                    False,
+                    f"node scope_id '{node.scope_id}' excluded (requested '{self.exact_scope_id}')",
+                )
+            return (True, "")
+
+        if node.scope == MemoryScope.GLOBAL:
+            if not self.include_global:
+                return (False, "global scope excluded")
+            # Preserve backward compatibility for legacy metadata/tag-only project scoping.
+            if self.project:
+                allowed_legacy, detail = node_allowed_for_project(node, self.project)
+                if not allowed_legacy:
+                    return (False, detail)
+            return (True, "")
+
+        if node.scope == MemoryScope.WORKSPACE:
+            if not self.workspace:
+                return (False, f"node belongs to workspace '{node.scope_id}' (no active workspace)")
+            if node.scope_id.strip().lower() != self.workspace.lower():
+                return (
+                    False,
+                    f"node belongs to workspace '{node.scope_id}' (requested '{self.workspace}')",
+                )
+            return (True, "")
+
+        if node.scope == MemoryScope.PROJECT:
+            if not self.project:
+                return (False, f"node belongs to project '{node.scope_id}' (no active project)")
+            if node.scope_id.strip().lower() != self.project.lower():
+                return (
+                    False,
+                    f"node belongs to project '{node.scope_id}' (requested '{self.project}')",
+                )
+            return (True, "")
+
+        if node.scope == MemoryScope.SESSION:
+            if not self.session:
+                return (False, f"node belongs to session '{node.scope_id}' (no active session)")
+            if node.scope_id.strip().lower() != self.session.lower():
+                return (
+                    False,
+                    f"node belongs to session '{node.scope_id}' (requested '{self.session}')",
+                )
+            return (True, "")
+
+        return (True, "")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "workspace": self.workspace,
+            "project": self.project,
+            "session": self.session,
+            "include_global": self.include_global,
+            "exact_scope": self.exact_scope.value if self.exact_scope else None,
+            "exact_scope_id": self.exact_scope_id,
+        }
+
+
 def extract_node_project(node: MemoryNode) -> str:
     """Return the explicit project identifier assigned to ``node``, or ``""`` if unscoped."""
+    if node.scope == MemoryScope.PROJECT and node.scope_id.strip():
+        return node.scope_id.strip()
     meta_proj = node.metadata.get("project")
     if isinstance(meta_proj, str) and meta_proj.strip():
         return meta_proj.strip()
@@ -335,6 +596,15 @@ class MemoryNode:
     metadata: dict[str, Any] = field(default_factory=dict)
     content_hash: str = ""
     superseded_by: str | None = None
+    scope: MemoryScope = MemoryScope.GLOBAL
+    scope_id: str = ""
+    source: MemorySource = MemorySource.EXPLICIT_USER_STATEMENT
+    memory_type: MemoryType = MemoryType.EPISODE
+    last_verified: float | None = None
+
+    def scope_label(self) -> str:
+        """Return a canonical human-readable scope tag such as ``project:my-app`` or ``global``."""
+        return f"{self.scope.value}:{self.scope_id}" if self.scope_id else self.scope.value
 
     def is_valid_at(self, as_of: float) -> bool:
         """Return True if this node is active and valid at bi-temporal instant ``as_of``."""
@@ -354,6 +624,10 @@ class MemoryNode:
             "layer": self.layer.value,
             "content": self.content,
             "branch": self.branch,
+            "scope": self.scope.value,
+            "scope_id": self.scope_id,
+            "source": self.source.value,
+            "memory_type": self.memory_type.value,
             "subject": self.subject,
             "predicate": self.predicate,
             "value": self.value,
@@ -366,6 +640,8 @@ class MemoryNode:
             "valid_to_iso": format_timestamp(self.valid_to),
             "recorded_at": self.recorded_at,
             "recorded_at_iso": format_timestamp(self.recorded_at),
+            "last_verified": self.last_verified,
+            "last_verified_iso": format_timestamp(self.last_verified),
             "tags": list(self.tags),
             "metadata": dict(self.metadata),
             "content_hash": self.content_hash,
@@ -915,6 +1191,7 @@ class StoreStats:
     edges_by_type: dict[str, int]
     db_size_bytes: int
     checkpoint_count: int = 0
+    nodes_by_scope: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -930,6 +1207,7 @@ class StoreStats:
             "pinned_nodes": self.pinned_nodes,
             "total_edges": self.total_edges,
             "nodes_by_layer": dict(self.nodes_by_layer),
+            "nodes_by_scope": dict(self.nodes_by_scope),
             "edges_by_type": dict(self.edges_by_type),
             "db_size_bytes": self.db_size_bytes,
         }
@@ -1229,6 +1507,10 @@ class HistoryEntry:
         return {
             "node_id": self.node.node_id,
             "layer": self.node.layer.value,
+            "scope": self.node.scope.value,
+            "scope_id": self.node.scope_id,
+            "source": self.node.source.value,
+            "memory_type": self.node.memory_type.value,
             "content": self.node.content,
             "subject": self.node.subject,
             "predicate": self.node.predicate,
@@ -1242,6 +1524,8 @@ class HistoryEntry:
             "valid_to_iso": format_timestamp(self.node.valid_to),
             "recorded_at": self.node.recorded_at,
             "recorded_at_iso": format_timestamp(self.node.recorded_at),
+            "last_verified": self.node.last_verified,
+            "last_verified_iso": format_timestamp(self.node.last_verified),
             "supersedes": list(self.supersedes),
             "superseded_by": self.superseded_by,
             "derived_from": list(self.derived_from),
@@ -1285,10 +1569,14 @@ class SubjectHistory:
             if entry.node.predicate or entry.node.value:
                 triple = f" ({entry.node.subject} {entry.node.predicate} {entry.node.value})".strip()
                 triple = f" {triple}"
+            scope_lbl = entry.node.scope_label()
             lines.append(
-                f"  {idx}. [{entry.status.upper()}] {entry.node.node_id} [{vf} -> {vt}]{triple}"
+                f"  {idx}. [{entry.status.upper()}] {entry.node.node_id} "
+                f"({scope_lbl}, {entry.node.source.value}) [{vf} -> {vt}]{triple}"
             )
             lines.append(f"     {entry.node.content}")
+            if entry.node.last_verified is not None:
+                lines.append(f"     last_verified: {format_timestamp(entry.node.last_verified)}")
             if entry.supersedes:
                 lines.append(f"     supersedes: {', '.join(entry.supersedes)}")
             if entry.superseded_by:
@@ -1309,4 +1597,97 @@ class SubjectHistory:
             "active_node_ids": list(self.active_node_ids),
             "entry_count": len(self.entries),
             "entries": [e.to_dict() for e in self.entries],
+        }
+
+
+@dataclass(frozen=True)
+class BeliefConflict:
+    """An unresolved contradiction between two active memory nodes (including trust-guarded blocks)."""
+
+    edge_id: str
+    branch: str
+    scope: MemoryScope
+    scope_id: str
+    subject: str
+    predicate: str
+    candidate: MemoryNode
+    existing: MemoryNode
+    reason: str
+    blocked_by: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "edge_id": self.edge_id,
+            "branch": self.branch,
+            "scope": self.scope.value,
+            "scope_id": self.scope_id,
+            "subject": self.subject,
+            "predicate": self.predicate,
+            "blocked_by": self.blocked_by,
+            "reason": self.reason,
+            "candidate": self.candidate.to_dict(),
+            "existing": self.existing.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class ExtractedMemory:
+    """A candidate memory produced by a ``MemoryExtractor`` plugin before or during ingestion."""
+
+    content: str
+    layer: MemoryLayer = MemoryLayer.EPISODIC
+    memory_type: MemoryType = MemoryType.EPISODE
+    scope: MemoryScope = MemoryScope.PROJECT
+    scope_id: str = ""
+    subject: str = ""
+    predicate: str = ""
+    value: str = ""
+    confidence: float = 0.75
+    source: MemorySource = MemorySource.AGENT_INFERRED
+    pinned: bool = False
+    tags: tuple[str, ...] = ()
+    files: tuple[str, ...] = ()
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "content": self.content,
+            "layer": self.layer.value,
+            "memory_type": self.memory_type.value,
+            "scope": self.scope.value,
+            "scope_id": self.scope_id,
+            "subject": self.subject,
+            "predicate": self.predicate,
+            "value": self.value,
+            "confidence": self.confidence,
+            "source": self.source.value,
+            "pinned": self.pinned,
+            "tags": list(self.tags),
+            "files": list(self.files),
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class ExtractionReport:
+    """Structured outcome of running a ``MemoryExtractor`` on a developer or agent transcript."""
+
+    extractor_name: str
+    branch: str
+    dry_run: bool
+    extracted: tuple[ExtractedMemory, ...]
+    ingested_nodes: tuple[MemoryNode, ...]
+    blocked_conflicts: tuple[BeliefConflict, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "extractor_name": self.extractor_name,
+            "branch": self.branch,
+            "dry_run": self.dry_run,
+            "extracted_count": len(self.extracted),
+            "ingested_count": len(self.ingested_nodes),
+            "blocked_conflict_count": len(self.blocked_conflicts),
+            "extracted": [e.to_dict() for e in self.extracted],
+            "ingested_nodes": [n.to_dict() for n in self.ingested_nodes],
+            "blocked_conflicts": [c.to_dict() for c in self.blocked_conflicts],
         }

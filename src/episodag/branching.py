@@ -42,6 +42,11 @@ _NODE_COMPARE_FIELDS: tuple[str, ...] = (
     "valid_from",
     "valid_to",
     "superseded_by",
+    "scope",
+    "scope_id",
+    "source",
+    "memory_type",
+    "last_verified",
     "tags",
     "metadata",
 )
@@ -146,12 +151,14 @@ class BranchManager:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 )
                 SELECT
                     ?, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 FROM nodes
                 WHERE branch = ?
                 """,
@@ -270,12 +277,14 @@ class BranchManager:
                 INSERT INTO snapshot_nodes(
                     snapshot_id, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 )
                 SELECT
                     ?, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 FROM nodes
                 WHERE branch = ?
                 """,
@@ -397,12 +406,14 @@ class BranchManager:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 )
                 SELECT
                     ?, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 FROM snapshot_nodes
                 WHERE snapshot_id = ?
                 """,
@@ -899,4 +910,9 @@ class BranchManager:
             metadata=dict(node.metadata),
             content_hash=node.content_hash,
             superseded_by=node.superseded_by,
+            scope=node.scope,
+            scope_id=node.scope_id,
+            source=node.source,
+            memory_type=node.memory_type,
+            last_verified=node.last_verified,
         )

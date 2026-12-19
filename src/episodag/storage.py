@@ -18,13 +18,19 @@ from episodag.models import (
     EdgeType,
     MemoryLayer,
     MemoryNode,
+    MemoryScope,
+    MemorySource,
+    MemoryType,
     NodeNotFoundError,
     SchemaMigrationError,
     StoreStats,
+    infer_memory_type,
     now_utc,
+    parse_memory_scope,
+    parse_memory_source,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _FTS_ASCII_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+")
@@ -108,9 +114,32 @@ def sanitize_fts_query(query: str) -> str:
 def _row_to_node(row: sqlite3.Row) -> MemoryNode:
     tags_raw = json.loads(row["tags_json"]) if row["tags_json"] else []
     meta_raw = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+    keys = row.keys()
+    layer = MemoryLayer(row["layer"])
+    scope = (
+        parse_memory_scope(row["scope"])
+        if "scope" in keys and row["scope"]
+        else MemoryScope.GLOBAL
+    )
+    scope_id = str(row["scope_id"]) if "scope_id" in keys and row["scope_id"] is not None else ""
+    source = (
+        parse_memory_source(row["source"])
+        if "source" in keys and row["source"]
+        else MemorySource.EXPLICIT_USER_STATEMENT
+    )
+    mem_type = (
+        infer_memory_type(row["memory_type"], layer=layer)
+        if "memory_type" in keys and row["memory_type"]
+        else infer_memory_type(layer=layer)
+    )
+    last_verified = (
+        float(row["last_verified"])
+        if "last_verified" in keys and row["last_verified"] is not None
+        else None
+    )
     return MemoryNode(
         node_id=row["node_id"],
-        layer=MemoryLayer(row["layer"]),
+        layer=layer,
         content=row["content"],
         branch=row["branch"],
         subject=row["subject"],
@@ -126,6 +155,11 @@ def _row_to_node(row: sqlite3.Row) -> MemoryNode:
         metadata=meta_raw,
         content_hash=row["content_hash"],
         superseded_by=row["superseded_by"],
+        scope=scope,
+        scope_id=scope_id,
+        source=source,
+        memory_type=mem_type,
+        last_verified=last_verified,
     )
 
 
@@ -260,6 +294,8 @@ class Storage:
             self._apply_migration_v3()
         if current < 4:
             self._apply_migration_v4()
+        if current < 5:
+            self._apply_migration_v5()
 
     def _apply_migration_v1(self) -> None:
         ddl_statements = [
@@ -632,6 +668,129 @@ class Storage:
                 (now,),
             )
 
+    def _apply_migration_v5(self) -> None:
+        with self.transaction():
+            node_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()
+            }
+            if "scope" not in node_cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"
+                )
+            if "scope_id" not in node_cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "source" not in node_cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN source TEXT NOT NULL DEFAULT 'explicit_user_statement'"
+                )
+            if "memory_type" not in node_cols:
+                self._conn.execute(
+                    "ALTER TABLE nodes ADD COLUMN memory_type TEXT NOT NULL DEFAULT 'episode'"
+                )
+            if "last_verified" not in node_cols:
+                self._conn.execute("ALTER TABLE nodes ADD COLUMN last_verified REAL")
+
+            snap_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(snapshot_nodes)").fetchall()
+            }
+            if "scope" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshot_nodes ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'"
+                )
+            if "scope_id" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshot_nodes ADD COLUMN scope_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "source" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshot_nodes ADD COLUMN source TEXT NOT NULL DEFAULT 'explicit_user_statement'"
+                )
+            if "memory_type" not in snap_cols:
+                self._conn.execute(
+                    "ALTER TABLE snapshot_nodes ADD COLUMN memory_type TEXT NOT NULL DEFAULT 'episode'"
+                )
+            if "last_verified" not in snap_cols:
+                self._conn.execute("ALTER TABLE snapshot_nodes ADD COLUMN last_verified REAL")
+
+            # Backfill legacy v1-v4 rows from layer, tags, and metadata cleanly.
+            existing_rows = self._conn.execute(
+                "SELECT id, layer, tags_json, metadata_json FROM nodes"
+            ).fetchall()
+            updates: list[tuple[str, str, str, str, int]] = []
+            for row in existing_rows:
+                layer = MemoryLayer(str(row["layer"]))
+                meta = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+                tags = json.loads(row["tags_json"]) if row["tags_json"] else []
+
+                raw_scope = str(meta.get("scope", "")).strip().lower()
+                raw_proj = str(meta.get("project", "")).strip()
+                if not raw_proj:
+                    for t in tags:
+                        t_str = str(t).strip()
+                        if t_str.lower().startswith("project:"):
+                            raw_proj = t_str.split(":", 1)[1].strip()
+                            if raw_proj:
+                                break
+
+                scope_val = "global"
+                scope_id_val = ""
+                if raw_scope in ("global", "workspace", "project", "session"):
+                    scope_val = raw_scope
+                    if raw_scope == "project":
+                        scope_id_val = str(meta.get("scope_id", raw_proj)).strip()
+                    elif raw_scope == "workspace":
+                        scope_id_val = str(meta.get("scope_id", meta.get("workspace", ""))).strip()
+                    elif raw_scope == "session":
+                        scope_id_val = str(meta.get("scope_id", meta.get("session", ""))).strip()
+                elif raw_proj:
+                    scope_val = "project"
+                    scope_id_val = raw_proj
+
+                raw_src = str(meta.get("source", "")).strip()
+                try:
+                    source_val = parse_memory_source(raw_src).value if raw_src else "explicit_user_statement"
+                except ValueError:
+                    source_val = "explicit_user_statement"
+
+                kind_val = str(meta.get("kind", "")).strip()
+                mem_type_val = infer_memory_type(kind=kind_val, layer=layer).value
+                updates.append((scope_val, scope_id_val, source_val, mem_type_val, int(row["id"])))
+
+            if updates:
+                self._conn.executemany(
+                    """
+                    UPDATE nodes
+                    SET scope = ?, scope_id = ?, source = ?, memory_type = ?
+                    WHERE id = ?
+                    """,
+                    updates,
+                )
+
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_nodes_branch_scope_subject
+                ON nodes(branch, scope, scope_id, subject, predicate, valid_to)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_nodes_branch_scope_valid
+                ON nodes(branch, scope, scope_id, valid_to)
+                """
+            )
+            now = now_utc()
+            self._conn.execute(
+                """
+                INSERT INTO schema_migrations(version, applied_at, description)
+                VALUES (5, ?, 'Four-level scopes (global/workspace/project/session), trust source provenance, memory_type, and last_verified')
+                """,
+                (now,),
+            )
+
     def get_kv(self, key: str, default: str | None = None) -> str | None:
         row = self._conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
         return str(row["value"]) if row is not None else default
@@ -673,9 +832,10 @@ class Storage:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(branch, node_id) DO UPDATE SET
                     layer = excluded.layer,
                     content = excluded.content,
@@ -693,7 +853,12 @@ class Storage:
                     search_terms = excluded.search_terms,
                     metadata_json = excluded.metadata_json,
                     content_hash = excluded.content_hash,
-                    superseded_by = excluded.superseded_by
+                    superseded_by = excluded.superseded_by,
+                    scope = excluded.scope,
+                    scope_id = excluded.scope_id,
+                    source = excluded.source,
+                    memory_type = excluded.memory_type,
+                    last_verified = excluded.last_verified
                 """,
                 (
                     node.branch,
@@ -715,6 +880,11 @@ class Storage:
                     meta_json,
                     node.content_hash,
                     node.superseded_by,
+                    node.scope.value,
+                    node.scope_id,
+                    node.source.value,
+                    node.memory_type.value,
+                    node.last_verified,
                 ),
             )
         return node
@@ -752,6 +922,11 @@ class Storage:
                     json.dumps(n.metadata, sort_keys=True, ensure_ascii=True),
                     n.content_hash,
                     n.superseded_by,
+                    n.scope.value,
+                    n.scope_id,
+                    n.source.value,
+                    n.memory_type.value,
+                    n.last_verified,
                 )
             )
         with self.transaction():
@@ -760,9 +935,10 @@ class Storage:
                 INSERT INTO nodes(
                     branch, node_id, layer, content, subject, predicate, value,
                     confidence, pinned, token_count, valid_from, valid_to, recorded_at,
-                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by
+                    tags_json, tags_text, search_terms, metadata_json, content_hash, superseded_by,
+                    scope, scope_id, source, memory_type, last_verified
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(branch, node_id) DO UPDATE SET
                     layer = excluded.layer,
                     content = excluded.content,
@@ -780,7 +956,12 @@ class Storage:
                     search_terms = excluded.search_terms,
                     metadata_json = excluded.metadata_json,
                     content_hash = excluded.content_hash,
-                    superseded_by = excluded.superseded_by
+                    superseded_by = excluded.superseded_by,
+                    scope = excluded.scope,
+                    scope_id = excluded.scope_id,
+                    source = excluded.source,
+                    memory_type = excluded.memory_type,
+                    last_verified = excluded.last_verified
                 """,
                 rows,
             )
@@ -859,6 +1040,30 @@ class Storage:
             if cur.rowcount == 0:
                 raise NodeNotFoundError(f"Node {node_id!r} not found on branch {branch!r}")
 
+    def update_node_verification(
+        self,
+        node_id: str,
+        branch: str,
+        *,
+        last_verified: float,
+        confidence: float | None = None,
+        source: MemorySource | None = None,
+    ) -> MemoryNode:
+        """Update verification freshness and optional confidence/source trust tier."""
+        existing = self.require_node(node_id, branch=branch)
+        new_conf = float(confidence) if confidence is not None else existing.confidence
+        new_source = source if source is not None else existing.source
+        with self.transaction():
+            self._conn.execute(
+                """
+                UPDATE nodes
+                SET last_verified = ?, confidence = ?, source = ?
+                WHERE branch = ? AND node_id = ?
+                """,
+                (last_verified, new_conf, new_source.value, branch, node_id),
+            )
+        return self.require_node(node_id, branch=branch)
+
     def delete_nodes(self, node_ids: Sequence[str], branch: str) -> tuple[int, int]:
         """Delete specified nodes and cascade their incident edges on ``branch``."""
         if not node_ids:
@@ -885,6 +1090,10 @@ class Storage:
         branch: str = "main",
         *,
         layer: MemoryLayer | None = None,
+        scope: MemoryScope | None = None,
+        scope_id: str | None = None,
+        source: MemorySource | None = None,
+        memory_type: MemoryType | None = None,
         as_of: float | None = None,
         recorded_as_of: float | None = None,
         include_superseded: bool = False,
@@ -893,7 +1102,7 @@ class Storage:
         pinned_only: bool = False,
         limit: int | None = None,
     ) -> list[MemoryNode]:
-        """Query nodes on a branch with optional bi-temporal filtering."""
+        """Query nodes on a branch with optional bi-temporal, scope, and provenance filtering."""
         self.ensure_branch_exists(branch)
         clauses = ["branch = ?"]
         params: list[Any] = [branch]
@@ -901,6 +1110,18 @@ class Storage:
         if layer is not None:
             clauses.append("layer = ?")
             params.append(layer.value)
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope.value)
+        if scope_id is not None:
+            clauses.append("LOWER(scope_id) = LOWER(?)")
+            params.append(scope_id.strip())
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source.value)
+        if memory_type is not None:
+            clauses.append("memory_type = ?")
+            params.append(memory_type.value)
         if subject is not None:
             clauses.append("LOWER(subject) = LOWER(?)")
             params.append(subject)
@@ -940,13 +1161,18 @@ class Storage:
         subject: str,
         predicate: str | None = None,
         as_of: float | None = None,
+        *,
+        scope: MemoryScope | None = None,
+        scope_id: str | None = None,
     ) -> list[MemoryNode]:
-        """Find currently active semantic beliefs matching a subject (and optional predicate)."""
+        """Find currently active semantic beliefs matching a subject, predicate, and optional scope."""
         if not subject.strip():
             return []
         return self.list_nodes(
             branch=branch,
             layer=MemoryLayer.SEMANTIC,
+            scope=scope,
+            scope_id=scope_id,
             subject=subject,
             predicate=predicate if predicate else None,
             as_of=as_of,
@@ -1421,6 +1647,12 @@ class Storage:
         ).fetchall()
         nodes_by_layer = {str(r["layer"]): int(r["c"]) for r in layer_rows}
 
+        scope_rows = self._conn.execute(
+            "SELECT scope, COUNT(*) AS c FROM nodes WHERE branch = ? GROUP BY scope ORDER BY scope",
+            (target_branch,),
+        ).fetchall()
+        nodes_by_scope = {str(r["scope"]): int(r["c"]) for r in scope_rows}
+
         edge_rows = self._conn.execute(
             """
             SELECT edge_type, COUNT(*) AS c
@@ -1453,4 +1685,5 @@ class Storage:
             edges_by_type=edges_by_type,
             db_size_bytes=db_size,
             checkpoint_count=checkpoint_count,
+            nodes_by_scope=nodes_by_scope,
         )
