@@ -7,8 +7,10 @@ import hashlib
 import time
 from typing import Literal
 
-from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph
+from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph, _MULTI_VALUED_PREDICATES, beliefs_contradict
 from episodag.models import (
+    SCOPE_PRECEDENCE,
+    SOURCE_TRUST_RANK,
     BudgetMode,
     CausalEdge,
     CompiledItem,
@@ -19,13 +21,14 @@ from episodag.models import (
     EvictionReason,
     MemoryLayer,
     MemoryNode,
+    MemoryScope,
     ProvenanceReceipt,
     QueryExplainExcluded,
     QueryExplainSelected,
     QueryExplanation,
+    ScopeContext,
     Tokenizer,
     canonical_json,
-    node_allowed_for_project,
     now_utc,
     resolve_tokenizer_info,
 )
@@ -67,6 +70,10 @@ class ContextCompiler:
         max_tokens: int,
         branch: str = "main",
         project: str | None = None,
+        workspace: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         as_of: float | None = None,
         recorded_as_of: float | None = None,
         include_causal_deps: bool = True,
@@ -108,7 +115,13 @@ class ContextCompiler:
             allowed_layers = frozenset(
                 l if isinstance(l, MemoryLayer) else MemoryLayer(l) for l in layers
             )
-        clean_project = project.strip() if project is not None and project.strip() else None
+        scope_ctx = ScopeContext.from_args(
+            workspace=workspace,
+            project=project,
+            session=session,
+            scope=scope,
+            scope_id=scope_id,
+        )
 
         # 1. Gather candidates + audit superseded, not-yet-valid, layer-excluded, and cross-branch matches.
         active_by_id: dict[str, MemoryNode] = {}
@@ -173,8 +186,8 @@ class ContextCompiler:
                     )
                 )
                 return False
-            if clean_project is not None:
-                allowed, scope_detail = node_allowed_for_project(node, clean_project)
+            if scope_ctx is not None:
+                allowed, scope_detail = scope_ctx.allows(node)
                 if not allowed:
                     _record_eviction(
                         EvictedItem(
@@ -219,11 +232,32 @@ class ContextCompiler:
         ):
             _classify_branch_node(node)
 
-        # 1d. Fallback to recent active nodes when query is empty or has sparse lexical matches.
-        if clean_project is not None:
-            proj_hits = self._storage.fts_search(clean_project, branch=branch, limit=64)
-            for node, _ in proj_hits:
-                _classify_branch_node(node)
+        # 1d. Seed active scope-specific nodes + fallback to recent active nodes.
+        if scope_ctx is not None:
+            scope_seed_pairs: list[tuple[MemoryScope, str]] = []
+            if scope_ctx.exact_scope is not None:
+                scope_seed_pairs.append((scope_ctx.exact_scope, scope_ctx.exact_scope_id))
+            else:
+                if scope_ctx.session:
+                    scope_seed_pairs.append((MemoryScope.SESSION, scope_ctx.session))
+                if scope_ctx.project:
+                    scope_seed_pairs.append((MemoryScope.PROJECT, scope_ctx.project))
+                if scope_ctx.workspace:
+                    scope_seed_pairs.append((MemoryScope.WORKSPACE, scope_ctx.workspace))
+            for sc_enum, sc_id in scope_seed_pairs:
+                for node in self._storage.list_nodes(
+                    branch=branch,
+                    scope=sc_enum,
+                    scope_id=sc_id if sc_id else None,
+                    as_of=effective_as_of,
+                    recorded_as_of=recorded_as_of,
+                    limit=64,
+                ):
+                    _classify_branch_node(node)
+            if scope_ctx.project:
+                proj_hits = self._storage.fts_search(scope_ctx.project, branch=branch, limit=64)
+                for node, _ in proj_hits:
+                    _classify_branch_node(node)
 
         if not has_query_terms or len(active_by_id) < cfg.recent_fallback_limit:
             for node in self._storage.list_nodes(
@@ -314,6 +348,134 @@ class ContextCompiler:
                         detail=f"node resides on branch '{node.branch}'",
                     )
                 )
+
+        # 1g. Enforce source-trust guardrails (TRUST_BLOCKED) and 4-level hierarchical scope
+        #     precedence (SCOPE_OVERRIDDEN: session > project > workspace > global).
+        if active_by_id:
+            # 1g-i. Block lower-trust nodes that contradict active higher-trust beliefs in the same scope.
+            contra_edges = self._storage.get_edges_from_many(
+                sorted(active_by_id.keys()),
+                branch=branch,
+                edge_types=(EdgeType.CONTRADICTS,),
+            )
+            missing_contra_targets = sorted(
+                {
+                    e.target_id
+                    for e in contra_edges
+                    if e.target_id not in active_by_id
+                    and e.metadata.get("blocked_by") == "source_trust_guardrail"
+                }
+            )
+            if missing_contra_targets:
+                target_nodes_map = self._storage.get_nodes_by_ids(
+                    missing_contra_targets, branch=branch
+                )
+                for tid in missing_contra_targets:
+                    t_node = target_nodes_map.get(tid)
+                    if t_node is not None:
+                        _classify_branch_node(t_node)
+
+            trust_blocked_ids: dict[str, MemoryNode] = {}
+            for edge in contra_edges:
+                src = active_by_id.get(edge.source_id)
+                dst = active_by_id.get(edge.target_id)
+                if src is None or dst is None:
+                    continue
+                if SOURCE_TRUST_RANK[src.source] < SOURCE_TRUST_RANK[dst.source]:
+                    prev = trust_blocked_ids.get(src.node_id)
+                    if prev is None or SOURCE_TRUST_RANK[dst.source] > SOURCE_TRUST_RANK[prev.source]:
+                        trust_blocked_ids[src.node_id] = dst
+
+            # Also check in-memory same-scope semantic pairs for lower-trust contradictions.
+            sem_by_scope_key: dict[tuple[MemoryScope, str, str], list[MemoryNode]] = {}
+            for node in active_by_id.values():
+                if node.layer == MemoryLayer.SEMANTIC and node.subject.strip():
+                    key = (node.scope, node.scope_id.strip().lower(), node.subject.strip().lower())
+                    sem_by_scope_key.setdefault(key, []).append(node)
+            for grp in sem_by_scope_key.values():
+                if len(grp) < 2:
+                    continue
+                ordered_grp = sorted(
+                    grp,
+                    key=lambda n: (-SOURCE_TRUST_RANK[n.source], -n.valid_from, n.node_id),
+                )
+                for idx, high in enumerate(ordered_grp):
+                    for low in ordered_grp[idx + 1 :]:
+                        if SOURCE_TRUST_RANK[low.source] >= SOURCE_TRUST_RANK[high.source]:
+                            continue
+                        if low.node_id in trust_blocked_ids:
+                            continue
+                        is_contra, _ = beliefs_contradict(high, low)
+                        if is_contra:
+                            trust_blocked_ids[low.node_id] = high
+
+            for blocked_id in sorted(trust_blocked_ids.keys()):
+                blocked_node = active_by_id.pop(blocked_id, None)
+                bm25_raw_by_id.pop(blocked_id, None)
+                if blocked_node is None:
+                    continue
+                blocker = trust_blocked_ids[blocked_id]
+                _record_eviction(
+                    EvictedItem(
+                        node_id=blocked_node.node_id,
+                        layer=blocked_node.layer,
+                        branch=blocked_node.branch,
+                        content=blocked_node.content,
+                        token_cost=max(1, blocked_node.token_count),
+                        score=0.0,
+                        reason=EvictionReason.TRUST_BLOCKED,
+                        detail=(
+                            f"blocked by higher-trust {blocker.source.value} "
+                            f"node {blocker.node_id}"
+                        ),
+                    )
+                )
+
+            # 1g-ii. Resolve hierarchical scope precedence (session > project > workspace > global)
+            #        on single-valued semantic beliefs sharing (subject, predicate).
+            if scope_ctx is not None and scope_ctx.exact_scope is None:
+                by_subj_pred: dict[tuple[str, str], list[MemoryNode]] = {}
+                for node in active_by_id.values():
+                    if node.layer != MemoryLayer.SEMANTIC or not node.subject.strip():
+                        continue
+                    pred_norm = node.predicate.strip().lower()
+                    if node.metadata.get("multi_valued") or pred_norm in _MULTI_VALUED_PREDICATES:
+                        continue
+                    by_subj_pred.setdefault((node.subject.strip().lower(), pred_norm), []).append(node)
+
+                overridden_ids: dict[str, MemoryNode] = {}
+                for grp in by_subj_pred.values():
+                    ranks = {SCOPE_PRECEDENCE[n.scope] for n in grp}
+                    if len(ranks) < 2:
+                        continue
+                    max_rank = max(ranks)
+                    winners = sorted(
+                        [n for n in grp if SCOPE_PRECEDENCE[n.scope] == max_rank],
+                        key=lambda n: (-n.valid_from, -n.recorded_at, n.node_id),
+                    )
+                    winner = winners[0]
+                    for cand in grp:
+                        if SCOPE_PRECEDENCE[cand.scope] < max_rank:
+                            overridden_ids[cand.node_id] = winner
+
+                for ov_id in sorted(overridden_ids.keys()):
+                    ov_node = active_by_id.pop(ov_id, None)
+                    bm25_raw_by_id.pop(ov_id, None)
+                    if ov_node is None:
+                        continue
+                    winner = overridden_ids[ov_id]
+                    _record_eviction(
+                        EvictedItem(
+                            node_id=ov_node.node_id,
+                            layer=ov_node.layer,
+                            branch=ov_node.branch,
+                            content=ov_node.content,
+                            token_cost=max(1, ov_node.token_count),
+                            score=0.0,
+                            reason=EvictionReason.SCOPE_OVERRIDDEN,
+                            detail=f"overridden by {winner.scope_label()} node {winner.node_id}",
+                        )
+                    )
 
         # 2. Score all eligible active candidates deterministically.
         scored_list = self._scorer.score_candidates(
@@ -643,6 +805,10 @@ class ContextCompiler:
         max_tokens: int = 2048,
         branch: str = "main",
         project: str | None = None,
+        workspace: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         as_of: float | None = None,
         recorded_as_of: float | None = None,
         include_causal_deps: bool = True,
@@ -660,6 +826,10 @@ class ContextCompiler:
             max_tokens=max_tokens,
             branch=branch,
             project=project,
+            workspace=workspace,
+            session=session,
+            scope=scope,
+            scope_id=scope_id,
             as_of=as_of,
             recorded_as_of=recorded_as_of,
             include_causal_deps=include_causal_deps,

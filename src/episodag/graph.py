@@ -9,12 +9,15 @@ from typing import Any
 
 from episodag.models import (
     DAG_EDGE_TYPES,
+    SOURCE_TRUST_RANK,
+    BeliefConflict,
     CausalEdge,
     CycleError,
     EdgeType,
     Explanation,
     MemoryLayer,
     MemoryNode,
+    MemoryScope,
     compute_edge_id,
     now_utc,
 )
@@ -68,6 +71,11 @@ def beliefs_contradict(existing: MemoryNode, candidate: MemoryNode) -> tuple[boo
     if existing.layer != MemoryLayer.SEMANTIC or candidate.layer != MemoryLayer.SEMANTIC:
         return (False, "")
     if existing.node_id == candidate.node_id:
+        return (False, "")
+    if (
+        existing.scope != candidate.scope
+        or existing.scope_id.strip().lower() != candidate.scope_id.strip().lower()
+    ):
         return (False, "")
 
     subj_a = _normalize_text(existing.subject)
@@ -585,6 +593,8 @@ class CausalGraph:
             subject=node.subject,
             predicate=node.predicate if node.predicate.strip() else None,
             as_of=as_of,
+            scope=node.scope,
+            scope_id=node.scope_id,
         )
         conflicts: list[tuple[MemoryNode, str]] = []
         for old in sorted(existing_beliefs, key=lambda n: (n.valid_from, n.node_id)):
@@ -644,8 +654,9 @@ class CausalGraph:
         *,
         auto_supersede: bool = True,
         at_time: float | None = None,
+        enforce_trust_guardrail: bool = True,
     ) -> tuple[list[MemoryNode], list[CausalEdge]]:
-        """Detect contradictions for a newly stored semantic belief and optionally supersede."""
+        """Detect contradictions within the same scope and supersede when trust allows."""
         if node.layer != MemoryLayer.SEMANTIC or not node.subject.strip():
             return ([], [])
         conflicts = self.detect_contradictions(node, branch=node.branch)
@@ -654,7 +665,36 @@ class CausalGraph:
 
         superseded_nodes: list[MemoryNode] = []
         created_edges: list[CausalEdge] = []
+        higher_trust_conflicts = (
+            [
+                (old_node, reason)
+                for old_node, reason in conflicts
+                if SOURCE_TRUST_RANK[node.source] < SOURCE_TRUST_RANK[old_node.source]
+            ]
+            if enforce_trust_guardrail
+            else []
+        )
         with self._storage.transaction():
+            if higher_trust_conflicts:
+                # Candidate is blocked by an authoritative higher-trust belief in this scope;
+                # audit every higher-trust contradiction without superseding any active beliefs.
+                for old_node, reason in higher_trust_conflicts:
+                    contra_edge = self.link(
+                        node.node_id,
+                        old_node.node_id,
+                        EdgeType.CONTRADICTS,
+                        branch=node.branch,
+                        recorded_at=node.recorded_at,
+                        metadata={
+                            "reason": reason,
+                            "blocked_by": "source_trust_guardrail",
+                            "existing_source": old_node.source.value,
+                            "candidate_source": node.source.value,
+                        },
+                    )
+                    created_edges.append(contra_edge)
+                return (superseded_nodes, created_edges)
+
             for old_node, reason in conflicts:
                 if auto_supersede and node.valid_from >= old_node.valid_from:
                     sup_edge, contra_edge = self.supersede_belief(
@@ -680,3 +720,70 @@ class CausalGraph:
                     )
                     created_edges.append(contra_edge)
         return (superseded_nodes, created_edges)
+
+    def list_conflicts(
+        self,
+        *,
+        branch: str = "main",
+        scope: MemoryScope | None = None,
+        scope_id: str | None = None,
+        subject: str | None = None,
+        as_of: float | None = None,
+    ) -> list[BeliefConflict]:
+        """List unresolved contradictions between active nodes (including trust-guarded blocks)."""
+        self._storage.ensure_branch_exists(branch)
+        effective_as_of = as_of if as_of is not None else now_utc()
+        edges = self._storage.list_edges(branch=branch, edge_type=EdgeType.CONTRADICTS)
+        if not edges:
+            return []
+
+        endpoint_ids = sorted({e.source_id for e in edges} | {e.target_id for e in edges})
+        nodes_map = self._storage.get_nodes_by_ids(endpoint_ids, branch=branch)
+
+        clean_subj = subject.strip().lower() if subject and subject.strip() else None
+        clean_sid = scope_id.strip().lower() if scope_id is not None and scope_id.strip() else None
+
+        result: list[BeliefConflict] = []
+        for edge in edges:
+            src = nodes_map.get(edge.source_id)
+            dst = nodes_map.get(edge.target_id)
+            if src is None or dst is None:
+                continue
+            if not src.is_valid_at(effective_as_of) or not dst.is_valid_at(effective_as_of):
+                continue
+            if scope is not None and src.scope != scope and dst.scope != scope:
+                continue
+            if clean_sid is not None and (
+                src.scope_id.strip().lower() != clean_sid
+                and dst.scope_id.strip().lower() != clean_sid
+            ):
+                continue
+            subj = src.subject or dst.subject
+            if clean_subj is not None and subj.strip().lower() != clean_subj:
+                continue
+            pred = src.predicate or dst.predicate
+            result.append(
+                BeliefConflict(
+                    edge_id=edge.edge_id,
+                    branch=branch,
+                    scope=src.scope,
+                    scope_id=src.scope_id,
+                    subject=subj,
+                    predicate=pred,
+                    candidate=src,
+                    existing=dst,
+                    reason=str(edge.metadata.get("reason", "")),
+                    blocked_by=str(edge.metadata.get("blocked_by", "")),
+                )
+            )
+
+        result.sort(
+            key=lambda c: (
+                0 if c.blocked_by == "source_trust_guardrail" else 1,
+                c.scope.value,
+                c.scope_id.lower(),
+                c.subject.lower(),
+                c.edge_id,
+            )
+        )
+        return result

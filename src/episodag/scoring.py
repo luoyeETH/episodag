@@ -379,7 +379,10 @@ class HybridScorer:
         cfg: ScoringConfig,
         has_query: bool = True,
     ) -> float:
-        age_days = max(0.0, (as_of - node.valid_from) / 86400.0)
+        anchor_ts = node.valid_from
+        if node.last_verified is not None and node.last_verified <= as_of:
+            anchor_ts = max(anchor_ts, node.last_verified)
+        age_days = max(0.0, (as_of - anchor_ts) / 86400.0)
         if node.layer == MemoryLayer.WORKING:
             half_life = cfg.half_life_days_working
             floor = cfg.min_temporal_decay
