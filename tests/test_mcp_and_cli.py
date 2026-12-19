@@ -114,6 +114,9 @@ class TestMCPStdioSubprocess(unittest.TestCase):
                         "resume",
                         "explain",
                         "history",
+                        "verify",
+                        "conflicts",
+                        "extract",
                     ],
                 )
 
@@ -361,7 +364,7 @@ class TestCLIEndToEnd(unittest.TestCase):
 
             r_init = self._run_cli("init", "--db", db, "--json")
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
-            self.assertEqual(json.loads(r_init.stdout)["schema_version"], 4)
+            self.assertEqual(json.loads(r_init.stdout)["schema_version"], 5)
 
             r_e1 = self._run_cli(
                 "ingest",

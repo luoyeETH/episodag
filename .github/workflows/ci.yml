@@ -45,6 +45,7 @@ jobs:
           python examples/03_mcp_stdio_client.py
           python examples/04_custom_embedder_hook.py
           python examples/05_claude_to_codex_handoff.py
+          python examples/06_scoped_preferences_and_trust_guardrails.py
 
       - name: Run benchmark & memory quality evaluation smoke tests
         run: |
