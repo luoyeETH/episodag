@@ -22,16 +22,22 @@ from episodag.models import (
     HistoryStatus,
     MemoryLayer,
     MemoryNode,
+    MemoryScope,
+    MemorySource,
+    MemoryType,
     NodeNotFoundError,
     ResumePacket,
+    ScopeContext,
     SubjectHistory,
     Tokenizer,
     canonical_json,
     compute_checkpoint_id,
     extract_node_project,
-    node_allowed_for_project,
+    infer_memory_type,
     node_belongs_to_project,
     now_utc,
+    parse_memory_scope,
+    parse_memory_source,
     resolve_tokenizer_info,
 )
 from episodag.scoring import ScoringConfig
@@ -96,6 +102,12 @@ def _node_role_tokens(node: MemoryNode) -> set[str]:
 
 
 def _is_preference_node(node: MemoryNode) -> bool:
+    if node.memory_type == MemoryType.PREFERENCE:
+        return True
+    if node.scope == MemoryScope.GLOBAL and node.layer == MemoryLayer.SEMANTIC:
+        subj = node.subject.strip().lower()
+        if subj.startswith(("user.", "global.")):
+            return True
     scope = str(node.metadata.get("scope", "")).strip().lower()
     if scope == "global":
         return True
@@ -161,8 +173,12 @@ class HandoffEngine:
         content: str,
         *,
         project: str = "",
-        scope: str = "",
+        workspace: str = "",
+        session: str = "",
+        scope: MemoryScope | str = "",
+        scope_id: str = "",
         kind: str = "",
+        memory_type: MemoryType | str | None = None,
         layer: MemoryLayer | str | None = None,
         branch: str = "main",
         subject: str = "",
@@ -171,7 +187,8 @@ class HandoffEngine:
         confidence: float = 1.0,
         pinned: bool = False,
         agent: str = "",
-        source: str = "",
+        source: MemorySource | str | None = None,
+        last_verified: float | None = None,
         files: Sequence[str] = (),
         tags: Sequence[str] = (),
         valid_from: float | None = None,
@@ -184,40 +201,87 @@ class HandoffEngine:
         auto_supersede: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> MemoryNode:
-        """Save a memory with ergonomic layer inference, project/scope routing, and provenance."""
+        """Save a memory with ergonomic layer/type inference, 4-level scope routing, and provenance."""
         clean_project = project.strip()
-        clean_scope = scope.strip().lower()
-        if clean_scope and clean_scope not in VALID_SCOPES:
+        clean_workspace = workspace.strip()
+        clean_session = session.strip()
+        clean_scope_id = scope_id.strip()
+
+        raw_scope = scope.value if isinstance(scope, MemoryScope) else str(scope).strip().lower()
+        if raw_scope and raw_scope not in VALID_SCOPES:
             allowed = ", ".join(sorted(VALID_SCOPES))
             raise ValueError(f"Unsupported scope {scope!r}; expected one of: {allowed}")
-        if not clean_scope:
-            if clean_project:
-                clean_scope = "project"
-            elif subject.strip().lower().startswith(("user.", "global.")):
-                clean_scope = "global"
 
+        resolved_scope: MemoryScope
+        resolved_scope_id: str
+        if raw_scope:
+            resolved_scope = parse_memory_scope(raw_scope)
+            if clean_scope_id:
+                resolved_scope_id = clean_scope_id
+            elif resolved_scope == MemoryScope.SESSION:
+                resolved_scope_id = clean_session
+            elif resolved_scope == MemoryScope.PROJECT:
+                resolved_scope_id = clean_project
+            elif resolved_scope == MemoryScope.WORKSPACE:
+                resolved_scope_id = clean_workspace
+            else:
+                resolved_scope_id = ""
+        elif clean_session:
+            resolved_scope = MemoryScope.SESSION
+            resolved_scope_id = clean_session
+        elif clean_project:
+            resolved_scope = MemoryScope.PROJECT
+            resolved_scope_id = clean_project
+        elif clean_workspace:
+            resolved_scope = MemoryScope.WORKSPACE
+            resolved_scope_id = clean_workspace
+        else:
+            resolved_scope = MemoryScope.GLOBAL
+            resolved_scope_id = ""
+
+        clean_scope = resolved_scope.value
         clean_kind = kind.strip().lower().replace("-", "_")
         resolved_layer: MemoryLayer
         if layer is not None:
             resolved_layer = layer if isinstance(layer, MemoryLayer) else MemoryLayer(layer)
-        elif subject.strip() or clean_kind in _SEMANTIC_KINDS:
+        elif subject.strip() or clean_kind in _SEMANTIC_KINDS or (
+            memory_type is not None
+            and infer_memory_type(memory_type)
+            in (MemoryType.PREFERENCE, MemoryType.DECISION, MemoryType.FACT)
+        ):
             resolved_layer = MemoryLayer.SEMANTIC
-        elif clean_kind in _WORKING_KINDS:
+        elif clean_kind in _WORKING_KINDS or (
+            memory_type is not None and infer_memory_type(memory_type) == MemoryType.TASK
+        ):
             resolved_layer = MemoryLayer.WORKING
         else:
             resolved_layer = MemoryLayer.EPISODIC
 
+        resolved_type = infer_memory_type(memory_type, kind=clean_kind, layer=resolved_layer)
+        resolved_source = parse_memory_source(source)
+
         meta: dict[str, Any] = dict(metadata) if metadata else {}
         if clean_project:
             meta["project"] = clean_project
-        if clean_scope:
-            meta["scope"] = clean_scope
+        elif resolved_scope == MemoryScope.PROJECT and resolved_scope_id:
+            meta["project"] = resolved_scope_id
+        if clean_workspace:
+            meta["workspace"] = clean_workspace
+        elif resolved_scope == MemoryScope.WORKSPACE and resolved_scope_id:
+            meta["workspace"] = resolved_scope_id
+        if clean_session:
+            meta["session"] = clean_session
+        elif resolved_scope == MemoryScope.SESSION and resolved_scope_id:
+            meta["session"] = resolved_scope_id
+        meta["scope"] = clean_scope
+        if resolved_scope_id:
+            meta["scope_id"] = resolved_scope_id
         if clean_kind:
             meta["kind"] = clean_kind
         if agent.strip():
             meta["agent"] = agent.strip()
-        if source.strip():
-            meta["source"] = source.strip()
+        if source is not None and str(source).strip():
+            meta["source"] = resolved_source.value
         clean_files = list(_dedupe_clean(files))
         if clean_files:
             existing_files = meta.get("files")
@@ -234,8 +298,13 @@ class HandoffEngine:
         enriched_tags: list[str] = list(tags)
         if clean_project:
             enriched_tags.append(f"project:{clean_project}")
-        if clean_scope:
-            enriched_tags.append(f"scope:{clean_scope}")
+        elif resolved_scope == MemoryScope.PROJECT and resolved_scope_id:
+            enriched_tags.append(f"project:{resolved_scope_id}")
+        if resolved_scope == MemoryScope.WORKSPACE and resolved_scope_id:
+            enriched_tags.append(f"workspace:{resolved_scope_id}")
+        if resolved_scope == MemoryScope.SESSION and resolved_scope_id:
+            enriched_tags.append(f"session:{resolved_scope_id}")
+        enriched_tags.append(f"scope:{clean_scope}")
         if clean_kind:
             enriched_tags.append(clean_kind.replace("_", "-"))
 
@@ -243,6 +312,11 @@ class HandoffEngine:
             content,
             layer=resolved_layer,
             branch=branch,
+            scope=resolved_scope,
+            scope_id=resolved_scope_id,
+            source=resolved_source,
+            memory_type=resolved_type,
+            last_verified=last_verified,
             subject=subject,
             predicate=predicate,
             value=value,
@@ -265,6 +339,10 @@ class HandoffEngine:
         query: str,
         *,
         project: str | None = None,
+        workspace: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         max_tokens: int = 1024,
         branch: str = "main",
         as_of: float | None = None,
@@ -284,6 +362,10 @@ class HandoffEngine:
             max_tokens=max_tokens,
             branch=branch,
             project=project,
+            workspace=workspace,
+            session=session,
+            scope=scope,
+            scope_id=scope_id,
             as_of=as_of,
             recorded_as_of=recorded_as_of,
             include_causal_deps=include_causal_deps,
@@ -510,6 +592,9 @@ class HandoffEngine:
                     " | ".join(parts),
                     layer=MemoryLayer.WORKING,
                     branch=branch,
+                    scope=MemoryScope.PROJECT if clean_project else MemoryScope.GLOBAL,
+                    scope_id=clean_project,
+                    memory_type=MemoryType.TASK,
                     valid_from=ts,
                     recorded_at=ts,
                     tags=tuple(node_tags),
@@ -541,6 +626,8 @@ class HandoffEngine:
         self,
         *,
         project: str = "",
+        workspace: str = "",
+        session: str = "",
         branch: str = "main",
         from_agent: str = "",
         to_agent: str = "",
@@ -581,11 +668,24 @@ class HandoffEngine:
         resolved_from_agent = from_agent.strip() or (chk.agent if chk is not None else "")
         resolved_to_agent = to_agent.strip()
 
+        scope_ctx = ScopeContext.from_args(
+            workspace=workspace,
+            project=resolved_project or None,
+            session=session,
+        )
+
         active_nodes = self._storage.list_nodes(
             branch=branch,
             as_of=effective_as_of,
             include_superseded=False,
         )
+
+        # Exclude lower-trust nodes currently blocked by source_trust_guardrail.
+        blocked_ids = {
+            c.candidate.node_id
+            for c in self._graph.list_conflicts(branch=branch, as_of=effective_as_of)
+            if c.blocked_by == "source_trust_guardrail"
+        }
 
         # Deterministic chronological order (newest first for lists, stable tie-break by node_id).
         active_nodes.sort(key=lambda n: (-n.valid_from, -n.recorded_at, n.node_id))
@@ -594,9 +694,12 @@ class HandoffEngine:
         for node in active_nodes:
             if node.metadata.get("kind") == "checkpoint":
                 continue
-            allowed, _ = node_allowed_for_project(node, resolved_project or None)
-            if not allowed:
+            if node.node_id in blocked_ids:
                 continue
+            if scope_ctx is not None:
+                allowed, _ = scope_ctx.allows(node)
+                if not allowed:
+                    continue
             eligible_nodes.append(node)
 
         durable_prefs_list: list[str] = []
@@ -843,6 +946,8 @@ class HandoffEngine:
         self,
         *,
         project: str = "",
+        workspace: str = "",
+        session: str = "",
         query: str = "",
         branch: str = "main",
         agent: str = "",
@@ -859,6 +964,8 @@ class HandoffEngine:
         self._storage.ensure_branch_exists(branch)
         effective_as_of = as_of if as_of is not None else now_utc()
         clean_project = project.strip()
+        clean_workspace = workspace.strip()
+        clean_session = session.strip()
         clean_agent = agent.strip()
         tokenizer_name, tokenizer_mode = resolve_tokenizer_info(self._tokenizer)
 
@@ -896,6 +1003,8 @@ class HandoffEngine:
 
         handoff_pkt = self.handoff(
             project=resolved_project,
+            workspace=clean_workspace,
+            session=clean_session,
             branch=branch,
             to_agent=clean_agent,
             checkpoint_id=chk.checkpoint_id if chk is not None else None,
@@ -911,6 +1020,8 @@ class HandoffEngine:
             max_tokens=context_budget,
             branch=branch,
             project=resolved_project or None,
+            workspace=clean_workspace or None,
+            session=clean_session or None,
             as_of=effective_as_of,
             packing=packing,
             budget_mode=budget_mode,
@@ -920,6 +1031,8 @@ class HandoffEngine:
         if not bundle.text and handoff_pkt.truncated_sections and max_tokens > handoff_budget:
             handoff_pkt = self.handoff(
                 project=resolved_project,
+                workspace=clean_workspace,
+                session=clean_session,
                 branch=branch,
                 to_agent=clean_agent,
                 checkpoint_id=chk.checkpoint_id if chk is not None else None,
@@ -948,6 +1061,8 @@ class HandoffEngine:
                     max_tokens=trial_budget,
                     branch=branch,
                     project=resolved_project or None,
+                    workspace=clean_workspace or None,
+                    session=clean_session or None,
                     as_of=effective_as_of,
                     packing=packing,
                     budget_mode=budget_mode,
@@ -961,6 +1076,8 @@ class HandoffEngine:
                     max_tokens=0,
                     branch=branch,
                     project=resolved_project or None,
+                    workspace=clean_workspace or None,
+                    session=clean_session or None,
                     as_of=effective_as_of,
                     packing=packing,
                     budget_mode=budget_mode,
@@ -971,6 +1088,8 @@ class HandoffEngine:
             if used_tokens > max_tokens:
                 handoff_pkt = self.handoff(
                     project=resolved_project,
+                    workspace=clean_workspace,
+                    session=clean_session,
                     branch=branch,
                     to_agent=clean_agent,
                     checkpoint_id=chk.checkpoint_id if chk is not None else None,
@@ -1024,6 +1143,8 @@ class HandoffEngine:
         *,
         predicate: str | None = None,
         branch: str = "main",
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         as_of: float | None = None,
         limit: int | None = None,
     ) -> SubjectHistory:
@@ -1032,12 +1153,16 @@ class HandoffEngine:
         if not clean_subj:
             raise ValueError("history requires a non-empty 'subject'")
         clean_pred = predicate.strip() if predicate and predicate.strip() else None
+        scope_enum = parse_memory_scope(scope) if scope is not None and str(scope).strip() else None
+        clean_sid = scope_id.strip() if scope_id is not None and scope_id.strip() else None
 
         self._storage.ensure_branch_exists(branch)
         effective_as_of = as_of if as_of is not None else now_utc()
 
         nodes = self._storage.list_nodes(
             branch=branch,
+            scope=scope_enum,
+            scope_id=clean_sid,
             subject=clean_subj,
             predicate=clean_pred,
             include_superseded=True,

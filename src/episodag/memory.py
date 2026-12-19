@@ -9,9 +9,11 @@ from typing import Any
 
 from episodag.branching import BranchManager
 from episodag.compiler import ContextCompiler, PackingMode
+from episodag.extractors import MemoryExtractor, RuleBasedExtractor
 from episodag.graph import CAUSAL_CHAIN_EDGE_TYPES, CausalGraph
 from episodag.handoff import HandoffEngine
 from episodag.models import (
+    BeliefConflict,
     BranchDiff,
     BranchInfo,
     BudgetMode,
@@ -22,12 +24,16 @@ from episodag.models import (
     EdgeType,
     Embedder,
     Explanation,
+    ExtractionReport,
     ForgetResult,
     GCReport,
     HandoffFormat,
     HandoffPacket,
     MemoryLayer,
     MemoryNode,
+    MemoryScope,
+    MemorySource,
+    MemoryType,
     MergeResult,
     MergeStrategy,
     QueryExplanation,
@@ -38,7 +44,10 @@ from episodag.models import (
     Tokenizer,
     compute_content_hash,
     compute_node_id,
+    infer_memory_type,
     now_utc,
+    parse_memory_scope,
+    parse_memory_source,
     parse_timestamp,
 )
 from episodag.scoring import HybridScorer, ScoringConfig
@@ -56,10 +65,12 @@ class Episodag:
         *,
         tokenizer: Tokenizer | None = None,
         embedder: Embedder | None = None,
+        extractor: MemoryExtractor | None = None,
         scoring_config: ScoringConfig | None = None,
     ) -> None:
         self.tokenizer: Tokenizer = tokenizer or DefaultTokenizer()
         self.embedder: Embedder | None = embedder
+        self.extractor: MemoryExtractor = extractor or RuleBasedExtractor()
         self.storage = Storage(db_path)
         self.graph = CausalGraph(self.storage)
         self.scorer = HybridScorer(
@@ -102,6 +113,11 @@ class Episodag:
         *,
         layer: MemoryLayer | str = MemoryLayer.EPISODIC,
         branch: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str = "",
+        source: MemorySource | str | None = None,
+        memory_type: MemoryType | str | None = None,
+        last_verified: TimestampInput = None,
         subject: str = "",
         predicate: str = "",
         value: str = "",
@@ -128,6 +144,18 @@ class Episodag:
         target_branch = self._resolve_branch(branch)
         self.storage.ensure_branch_exists(target_branch)
 
+        scope_enum = parse_memory_scope(scope)
+        clean_scope_id = scope_id.strip() if scope_id else ""
+        if scope_enum == MemoryScope.GLOBAL:
+            clean_scope_id = ""
+        source_enum = parse_memory_source(source)
+        meta_dict = dict(metadata) if metadata else {}
+        mem_type_enum = infer_memory_type(
+            memory_type,
+            kind=str(meta_dict.get("kind", "")),
+            layer=layer_enum,
+        )
+
         rec_ts = parse_timestamp(recorded_at)
         if rec_ts is None:
             rec_ts = now_utc()
@@ -137,9 +165,15 @@ class Episodag:
         vt_ts = parse_timestamp(valid_to)
         if vt_ts is not None and vt_ts < vf_ts:
             raise ValueError("valid_to cannot be earlier than valid_from")
+        lv_ts = parse_timestamp(last_verified)
 
         clean_tags = tuple(dict.fromkeys(str(t).strip() for t in tags if str(t).strip()))
         c_hash = compute_content_hash(layer_enum, content, subject, predicate, value)
+        scope_salt = (
+            f"{scope_enum.value}:{clean_scope_id.lower()}"
+            if (scope_enum != MemoryScope.GLOBAL or clean_scope_id)
+            else ""
+        )
         resolved_id = node_id or compute_node_id(
             layer_enum,
             content,
@@ -148,6 +182,7 @@ class Episodag:
             value,
             valid_from=vf_ts,
             recorded_at=rec_ts,
+            salt=scope_salt,
         )
         token_count = max(1, int(self.tokenizer.count_tokens(content)))
 
@@ -166,9 +201,14 @@ class Episodag:
             valid_to=vt_ts,
             recorded_at=rec_ts,
             tags=clean_tags,
-            metadata=dict(metadata) if metadata else {},
+            metadata=meta_dict,
             content_hash=c_hash,
             superseded_by=None,
+            scope=scope_enum,
+            scope_id=clean_scope_id,
+            source=source_enum,
+            memory_type=mem_type_enum,
+            last_verified=lv_ts,
         )
 
         with self.storage.transaction():
@@ -267,6 +307,15 @@ class Episodag:
             tags_raw = rec.get("tags", ())
             clean_tags = tuple(dict.fromkeys(str(t).strip() for t in tags_raw if str(t).strip()))
             meta = dict(rec.get("metadata", {}))
+            scope_enum = parse_memory_scope(rec.get("scope"))
+            scope_id_str = "" if scope_enum == MemoryScope.GLOBAL else str(rec.get("scope_id", "")).strip()
+            source_enum = parse_memory_source(rec.get("source"))
+            mem_type_enum = infer_memory_type(
+                rec.get("memory_type"),
+                kind=str(meta.get("kind", "")),
+                layer=layer_enum,
+            )
+            lv_ts = parse_timestamp(rec.get("last_verified"))
             c_hash = compute_content_hash(layer_enum, content, subject, predicate, value)
             nid = rec.get("node_id") or compute_node_id(
                 layer_enum,
@@ -298,6 +347,11 @@ class Episodag:
                     metadata=meta,
                     content_hash=c_hash,
                     superseded_by=rec.get("superseded_by"),
+                    scope=scope_enum,
+                    scope_id=scope_id_str,
+                    source=source_enum,
+                    memory_type=mem_type_enum,
+                    last_verified=lv_ts,
                 )
             )
 
@@ -318,6 +372,10 @@ class Episodag:
         *,
         branch: str | None = None,
         layer: MemoryLayer | str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
+        source: MemorySource | str | None = None,
+        memory_type: MemoryType | str | None = None,
         as_of: TimestampInput = None,
         recorded_as_of: TimestampInput = None,
         include_superseded: bool = False,
@@ -326,15 +384,34 @@ class Episodag:
         pinned_only: bool = False,
         limit: int | None = None,
     ) -> list[MemoryNode]:
-        """List memory nodes on a branch with optional bi-temporal filtering."""
+        """List memory nodes on a branch with optional bi-temporal, scope, and provenance filtering."""
         layer_enum = (
             None
             if layer is None
             else (layer if isinstance(layer, MemoryLayer) else MemoryLayer(layer))
         )
+        scope_enum = (
+            None
+            if (scope is None or not str(scope).strip())
+            else parse_memory_scope(scope)
+        )
+        source_enum = (
+            None
+            if (source is None or not str(source).strip())
+            else parse_memory_source(source)
+        )
+        type_enum = (
+            None
+            if (memory_type is None or not str(memory_type).strip())
+            else infer_memory_type(memory_type)
+        )
         return self.storage.list_nodes(
             branch=self._resolve_branch(branch),
             layer=layer_enum,
+            scope=scope_enum,
+            scope_id=scope_id,
+            source=source_enum,
+            memory_type=type_enum,
             as_of=parse_timestamp(as_of),
             recorded_as_of=parse_timestamp(recorded_as_of),
             include_superseded=include_superseded,
@@ -417,6 +494,10 @@ class Episodag:
         max_tokens: int = 2048,
         branch: str | None = None,
         project: str | None = None,
+        workspace: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         as_of: TimestampInput = None,
         recorded_as_of: TimestampInput = None,
         include_causal_deps: bool = True,
@@ -434,6 +515,10 @@ class Episodag:
             max_tokens=max_tokens,
             branch=self._resolve_branch(branch),
             project=project,
+            workspace=workspace,
+            session=session,
+            scope=scope,
+            scope_id=scope_id,
             as_of=parse_timestamp(as_of),
             recorded_as_of=parse_timestamp(recorded_as_of),
             include_causal_deps=include_causal_deps,
@@ -453,6 +538,10 @@ class Episodag:
         max_tokens: int = 2048,
         branch: str | None = None,
         project: str | None = None,
+        workspace: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         as_of: TimestampInput = None,
         recorded_as_of: TimestampInput = None,
         include_causal_deps: bool = True,
@@ -470,6 +559,10 @@ class Episodag:
             max_tokens=max_tokens,
             branch=self._resolve_branch(branch),
             project=project,
+            workspace=workspace,
+            session=session,
+            scope=scope,
+            scope_id=scope_id,
             as_of=parse_timestamp(as_of),
             recorded_as_of=parse_timestamp(recorded_as_of),
             include_causal_deps=include_causal_deps,
@@ -482,15 +575,19 @@ class Episodag:
             scoring_config=scoring_config,
         )
 
-    # ---- High-level v0.6.0 cross-agent workflow methods ----
+    # ---- High-level v0.6.0–v0.7.0 cross-agent & lifecycle methods ----
 
     def remember(
         self,
         content: str,
         *,
         project: str = "",
-        scope: str = "",
+        workspace: str = "",
+        session: str = "",
+        scope: MemoryScope | str = "",
+        scope_id: str = "",
         kind: str = "",
+        memory_type: MemoryType | str | None = None,
         layer: MemoryLayer | str | None = None,
         branch: str | None = None,
         subject: str = "",
@@ -499,7 +596,8 @@ class Episodag:
         confidence: float = 1.0,
         pinned: bool = False,
         agent: str = "",
-        source: str = "",
+        source: MemorySource | str | None = None,
+        last_verified: TimestampInput = None,
         files: Sequence[str] = (),
         tags: Sequence[str] = (),
         valid_from: TimestampInput = None,
@@ -512,12 +610,16 @@ class Episodag:
         auto_supersede: bool = True,
         metadata: dict[str, Any] | None = None,
     ) -> MemoryNode:
-        """Save a memory with ergonomic layer inference, project/scope routing, and provenance."""
+        """Save a memory with ergonomic layer/type inference, 4-level scope routing, and provenance."""
         return self.handoffs.remember(
             content,
             project=project,
+            workspace=workspace,
+            session=session,
             scope=scope,
+            scope_id=scope_id,
             kind=kind,
+            memory_type=memory_type,
             layer=layer,
             branch=self._resolve_branch(branch),
             subject=subject,
@@ -527,6 +629,7 @@ class Episodag:
             pinned=pinned,
             agent=agent,
             source=source,
+            last_verified=parse_timestamp(last_verified),
             files=files,
             tags=tags,
             valid_from=parse_timestamp(valid_from),
@@ -545,6 +648,10 @@ class Episodag:
         query: str,
         *,
         project: str | None = None,
+        workspace: str | None = None,
+        session: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         max_tokens: int = 1024,
         branch: str | None = None,
         as_of: TimestampInput = None,
@@ -562,6 +669,10 @@ class Episodag:
         return self.handoffs.recall(
             query,
             project=project,
+            workspace=workspace,
+            session=session,
+            scope=scope,
+            scope_id=scope_id,
             max_tokens=max_tokens,
             branch=self._resolve_branch(branch),
             as_of=parse_timestamp(as_of),
@@ -665,6 +776,8 @@ class Episodag:
         self,
         *,
         project: str = "",
+        workspace: str = "",
+        session: str = "",
         branch: str | None = None,
         from_agent: str = "",
         to_agent: str = "",
@@ -677,6 +790,8 @@ class Episodag:
         """Generate a deterministic, token-bounded cross-agent handoff dossier."""
         return self.handoffs.handoff(
             project=project,
+            workspace=workspace,
+            session=session,
             branch=self._resolve_branch(branch),
             from_agent=from_agent,
             to_agent=to_agent,
@@ -691,6 +806,8 @@ class Episodag:
         self,
         *,
         project: str = "",
+        workspace: str = "",
+        session: str = "",
         query: str = "",
         branch: str | None = None,
         agent: str = "",
@@ -704,6 +821,8 @@ class Episodag:
         """Restore the latest checkpoint + relevant durable project/global context."""
         return self.handoffs.resume(
             project=project,
+            workspace=workspace,
+            session=session,
             query=query,
             branch=self._resolve_branch(branch),
             agent=agent,
@@ -721,6 +840,8 @@ class Episodag:
         *,
         predicate: str | None = None,
         branch: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
         as_of: TimestampInput = None,
         limit: int | None = None,
     ) -> SubjectHistory:
@@ -729,8 +850,190 @@ class Episodag:
             subject,
             predicate=predicate,
             branch=self._resolve_branch(branch),
+            scope=scope,
+            scope_id=scope_id,
             as_of=parse_timestamp(as_of),
             limit=limit,
+        )
+
+    def verify(
+        self,
+        node_id: str,
+        *,
+        branch: str | None = None,
+        verified_at: TimestampInput = None,
+        confidence: float | None = None,
+        promote_source: MemorySource | str | None = None,
+        reconcile: bool = True,
+    ) -> MemoryNode:
+        """Refresh ``last_verified`` freshness and optionally promote source trust & reconcile."""
+        if confidence is not None and not (0.0 <= confidence <= 1.0):
+            raise ValueError(f"confidence must be between 0.0 and 1.0, got {confidence}")
+        target_branch = self._resolve_branch(branch)
+        v_ts = parse_timestamp(verified_at)
+        if v_ts is None:
+            v_ts = now_utc()
+        src_enum = (
+            parse_memory_source(promote_source)
+            if promote_source is not None and str(promote_source).strip()
+            else None
+        )
+        with self.storage.transaction():
+            updated = self.storage.update_node_verification(
+                node_id,
+                target_branch,
+                last_verified=v_ts,
+                confidence=confidence,
+                source=src_enum,
+            )
+            if (
+                reconcile
+                and src_enum is not None
+                and updated.layer == MemoryLayer.SEMANTIC
+                and updated.subject
+                and updated.valid_to is None
+            ):
+                self.graph.reconcile_belief(
+                    updated,
+                    auto_supersede=True,
+                    at_time=max(updated.valid_from, v_ts),
+                )
+        return self.storage.require_node(node_id, branch=target_branch)
+
+    def conflicts(
+        self,
+        *,
+        branch: str | None = None,
+        scope: MemoryScope | str | None = None,
+        scope_id: str | None = None,
+        subject: str | None = None,
+        as_of: TimestampInput = None,
+    ) -> list[BeliefConflict]:
+        """List unresolved active belief contradictions (including trust-guarded blocks)."""
+        scope_enum = (
+            parse_memory_scope(scope)
+            if scope is not None and str(scope).strip()
+            else None
+        )
+        return self.graph.list_conflicts(
+            branch=self._resolve_branch(branch),
+            scope=scope_enum,
+            scope_id=scope_id,
+            subject=subject,
+            as_of=parse_timestamp(as_of),
+        )
+
+    def extract_transcript(
+        self,
+        transcript: str,
+        *,
+        extractor: MemoryExtractor | None = None,
+        scope: MemoryScope | str = MemoryScope.PROJECT,
+        scope_id: str = "",
+        project: str = "",
+        workspace: str = "",
+        session: str = "",
+        source: MemorySource | str = MemorySource.AGENT_INFERRED,
+        agent: str = "",
+        branch: str | None = None,
+        valid_from: TimestampInput = None,
+        recorded_at: TimestampInput = None,
+        dry_run: bool = False,
+    ) -> ExtractionReport:
+        """Run a pluggable ``MemoryExtractor`` on a transcript and optionally ingest safely."""
+        target_branch = self._resolve_branch(branch)
+        self.storage.ensure_branch_exists(target_branch)
+        active_extractor = extractor or self.extractor
+        ext_name = str(getattr(active_extractor, "name", type(active_extractor).__name__))
+
+        clean_project = project.strip()
+        clean_workspace = workspace.strip()
+        clean_session = session.strip()
+        resolved_scope = parse_memory_scope(scope)
+        resolved_scope_id = scope_id.strip()
+        if not resolved_scope_id:
+            if clean_session:
+                resolved_scope = MemoryScope.SESSION
+                resolved_scope_id = clean_session
+            elif clean_project:
+                resolved_scope = MemoryScope.PROJECT
+                resolved_scope_id = clean_project
+            elif clean_workspace:
+                resolved_scope = MemoryScope.WORKSPACE
+                resolved_scope_id = clean_workspace
+
+        default_src = parse_memory_source(source)
+        extracted_items = tuple(
+            active_extractor.extract(
+                transcript,
+                scope=resolved_scope,
+                scope_id=resolved_scope_id,
+                default_source=default_src,
+            )
+        )
+        if dry_run or not extracted_items:
+            return ExtractionReport(
+                extractor_name=ext_name,
+                branch=target_branch,
+                dry_run=dry_run,
+                extracted=extracted_items,
+                ingested_nodes=(),
+                blocked_conflicts=(),
+            )
+
+        base_rec = parse_timestamp(recorded_at)
+        if base_rec is None:
+            base_rec = now_utc()
+        base_vf = parse_timestamp(valid_from)
+        if base_vf is None:
+            base_vf = base_rec
+
+        ingested: list[MemoryNode] = []
+        with self.storage.transaction():
+            for idx, item in enumerate(extracted_items):
+                step_rec = round(base_rec + idx * 1e-6, 6)
+                step_vf = round(base_vf + idx * 1e-6, 6)
+                node = self.remember(
+                    item.content,
+                    scope=item.scope,
+                    scope_id=item.scope_id,
+                    project=item.scope_id if item.scope == MemoryScope.PROJECT else clean_project,
+                    workspace=item.scope_id if item.scope == MemoryScope.WORKSPACE else clean_workspace,
+                    session=item.scope_id if item.scope == MemoryScope.SESSION else clean_session,
+                    memory_type=item.memory_type,
+                    layer=item.layer,
+                    branch=target_branch,
+                    subject=item.subject,
+                    predicate=item.predicate,
+                    value=item.value,
+                    confidence=item.confidence,
+                    pinned=item.pinned,
+                    agent=agent,
+                    source=item.source,
+                    files=item.files,
+                    tags=item.tags,
+                    valid_from=step_vf,
+                    recorded_at=step_rec,
+                    metadata=dict(item.metadata),
+                )
+                ingested.append(node)
+
+        ingested_ids = {n.node_id for n in ingested}
+        blocked = tuple(
+            c
+            for c in self.graph.list_conflicts(
+                branch=target_branch,
+                as_of=round(base_vf + len(extracted_items) * 1e-6, 6),
+            )
+            if c.blocked_by == "source_trust_guardrail" and c.candidate.node_id in ingested_ids
+        )
+        return ExtractionReport(
+            extractor_name=ext_name,
+            branch=target_branch,
+            dry_run=False,
+            extracted=extracted_items,
+            ingested_nodes=tuple(ingested),
+            blocked_conflicts=blocked,
         )
 
     def current_branch(self) -> str:
